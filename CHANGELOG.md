@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.1-beta.6](https://github.com/ananyakumarmallik/trimtab/compare/v0.0.1-beta.5...v0.0.1-beta.6) (2026-11-29)
+
+
+### Features
+
+* add static-only mode, quarantine synthesis, and scale hardening ([#17](https://github.com/ananyakumarmallik/trimtab/issues/17)) ([b48c75b](https://github.com/ananyakumarmallik/trimtab/commit/b48c75be18accd8e4331f3eb94365522d0940373))
+
 ## [0.0.1-beta.5](https://github.com/akm14889/trimtab/compare/v0.0.1-beta.4...v0.0.1-beta.5) (2026-11-26)
 
 
