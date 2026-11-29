@@ -57,8 +57,13 @@ func renderTable(rep *metrics.AuditReport) string {
 			fmt.Fprintf(&b, " | %s excluded", formatInt(rep.Safety.ExcludedQueries))
 		}
 		b.WriteString(")\n")
+	} else if rep.Safety.StaticOnlyMode {
+		b.WriteString("Query Log Coverage: STATIC-ONLY OPT-IN (no runtime query log — MEDIUM confidence | Regret Detection NOT active)\n")
 	} else {
 		b.WriteString("Query Log Coverage: NONE CONFIGURED (Report-Only mode — no drops synthesized)\n")
+	}
+	if strings.EqualFold(rep.ActionMode, "quarantine") {
+		b.WriteString("Action Mode: quarantine (shadow-route drop candidates to quarantine sink)\n")
 	}
 	b.WriteString(strings.Repeat("=", 89) + "\n")
 
@@ -92,8 +97,21 @@ func renderTable(rep *metrics.AuditReport) string {
 		formatInt(rep.Summary.ProtectedFamilies),
 		wildcardSummary,
 	)
+	if rep.Summary.StaleFamilies > 0 {
+		fmt.Fprintf(&b, "Stale (0-series): %5s   | Historical remnants excluded from drop tranches\n",
+			formatInt(rep.Summary.StaleFamilies),
+		)
+	}
 
 	// Safety Gate Alerts
+	if rep.Safety.StaticOnlyMode {
+		fmt.Fprintf(&b, "\nWARNING: NO RUNTIME QUERY LOG — STATIC-ONLY OPT-IN (%s CONFIDENCE)\n", rep.Summary.Confidence)
+		b.WriteString("  ! Ad-hoc scripts/external consumers and automated Regret Detection are NOT active.\n")
+		fmt.Fprintf(&b, "  ! Tranches hard-capped at <= %.1f%%. Human review and explicit approval required.\n", rep.Summary.MaxDropPercentPerTranche)
+		if len(rep.Safety.StaticOnlyAcknowledgedUnused) > 0 {
+			fmt.Fprintf(&b, "  ! Acknowledged unused static categories: %s\n", strings.Join(rep.Safety.StaticOnlyAcknowledgedUnused, ", "))
+		}
+	}
 	if len(rep.Safety.BlockReasons) > 0 {
 		b.WriteString("\nSAFETY GATE (SYNTHESIS HELD — PASS-THROUGH / NO-OP ONLY)\n")
 		for _, r := range rep.Safety.BlockReasons {
@@ -301,8 +319,22 @@ func renderMarkdown(rep *metrics.AuditReport) string {
 			formatCoverageRatio(rep.Safety.QueryLogCoveredDays, rep.Safety.RequiredWindowDays),
 			formatInt(rep.Safety.APIUserQueries), formatInt(rep.Safety.RuleEvalQueries),
 		)
+	} else if rep.Safety.StaticOnlyMode {
+		b.WriteString("- **Query Log Coverage:** None configured (**Static-Only Opt-In**, `MEDIUM` confidence — Regret Detection NOT active)\n")
 	} else {
 		b.WriteString("- **Query Log Coverage:** None configured (**Report-Only mode**)\n")
+	}
+	if strings.EqualFold(rep.ActionMode, "quarantine") {
+		b.WriteString("- **Action Mode:** `quarantine` (candidates routed to quarantine sink instead of immediate hard-drop)\n")
+	}
+	if rep.Safety.StaticOnlyMode {
+		b.WriteString("\n> [!WARNING]\n")
+		fmt.Fprintf(&b, "> **NO RUNTIME QUERY LOG — STATIC-ONLY OPT-IN (`%s` Confidence):** Ad-hoc scripts/external consumers and automated Regret Detection are **NOT active**. Tranches are hard-capped at `<= %.1f%%`. Review every candidate carefully before approving.\n",
+			rep.Summary.Confidence, rep.Summary.MaxDropPercentPerTranche,
+		)
+		if len(rep.Safety.StaticOnlyAcknowledgedUnused) > 0 {
+			fmt.Fprintf(&b, "> Acknowledged unused static categories: `%s`.\n", strings.Join(rep.Safety.StaticOnlyAcknowledgedUnused, "`, `"))
+		}
 	}
 
 	b.WriteString("\n## Summary\n\n")
@@ -315,6 +347,9 @@ func renderMarkdown(rep *metrics.AuditReport) string {
 		rep.Summary.ActiveTranche, maxInt(rep.Summary.TotalTranches, rep.Summary.ActiveTranche),
 		formatInt(rep.Summary.SynthesizedSeries), rep.Summary.SynthesizedPercent, rep.Summary.MaxDropPercentPerTranche)
 	fmt.Fprintf(&b, "| Protected (Safe) | %s families |\n", formatInt(rep.Summary.ProtectedFamilies))
+	if rep.Summary.StaleFamilies > 0 {
+		fmt.Fprintf(&b, "| Stale (0-series) | %s families |\n", formatInt(rep.Summary.StaleFamilies))
+	}
 	fmt.Fprintf(&b, "| Wildcard Exclusions | %s |\n", formatWildcardSummary(rep.WildcardSources))
 
 	if len(rep.Safety.BlockReasons) > 0 {

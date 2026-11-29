@@ -133,6 +133,62 @@ func TestSynthesizeOTelGoldenAndContracts(t *testing.T) {
 			t.Fatal("when all drops are skipped, OTel output must fall back to __trimtab_noop__")
 		}
 	})
+
+	t.Run("quarantine mode normal and noop without service block", func(t *testing.T) {
+		synQ := New(Options{ActionMode: "quarantine"})
+		rep := &metrics.AuditReport{
+			GeneratedAt: auditTime,
+			Summary: metrics.AuditSummary{
+				ActiveTranche:      1,
+				TotalTranches:      4,
+				SynthesizedPercent: 14.8,
+			},
+			Safety: metrics.SafetyGateStatus{
+				QueryLogCoveredDays: 30,
+				RequiredWindowDays:  30,
+			},
+			ActiveDrops: []metrics.Recommendation{
+				{
+					FamilyName: "checkout_legacy_cart_gauge",
+					MetricType: metrics.MetricTypeGauge,
+					Action:     metrics.ActionDropFamily,
+					Series:     42800,
+					Reason:     "0 live consumers in 30d",
+					NamingMode: metrics.NamingPrometheusReceiver,
+				},
+				{
+					FamilyName: "orders_deprecated_latency_seconds",
+					MetricType: metrics.MetricTypeHistogram,
+					Action:     metrics.ActionDropFamily,
+					Series:     15068,
+					Reason:     "dead recording-rule chain (2 rules)",
+					NamingMode: metrics.NamingExplicitOTLP,
+					OTLPName:   "orders.deprecated.latency",
+				},
+			},
+		}
+		art, err := synQ.Synthesize(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		validateYAMLNoService(t, art.Content)
+		assertGolden(t, "quarantine.otel.yaml.golden", art.Content)
+
+		noopRep := &metrics.AuditReport{
+			GeneratedAt: auditTime,
+			Safety: metrics.SafetyGateStatus{
+				ReportOnly:          true,
+				QueryLogCoveredDays: 3,
+				RequiredWindowDays:  30,
+			},
+		}
+		artNoop, err := synQ.Synthesize(noopRep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		validateYAMLNoService(t, artNoop.Content)
+		assertGolden(t, "quarantine_noop.otel.yaml.golden", artNoop.Content)
+	})
 }
 
 func assertGolden(t *testing.T, name, got string) {

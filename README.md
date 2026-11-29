@@ -96,6 +96,9 @@ trimtab doctor --config trimtab.yaml
 
 # Acknowledge an intentional >20% drop in dashboard/rule counts
 trimtab analyze --config trimtab.yaml --accept-baseline-shift
+
+# Bypass persisted incremental query-log cursors and rescan the full observation window
+trimtab analyze --config trimtab.yaml --full-rescan
 ```
 
 ---
@@ -195,6 +198,7 @@ See [examples/demo/prometheus-remote-write.yaml.example](examples/demo/prometheu
 
 ## Documentation
 
+- [docs/STATIC_ONLY_AND_QUARANTINE.md](docs/STATIC_ONLY_AND_QUARANTINE.md) — Pure-SaaS Opt-In Static-Only Mode (`policy.allowStaticOnlyDrops`) & Shadow/Quarantine Workflow (`synthesizer.actionMode: "quarantine"`)
 - [docs/LOCAL_EXPERIENCE.md](docs/LOCAL_EXPERIENCE.md) — Step-by-step local try-it guide (offline HTML report & live Kind + Grafana dashboard)
 - [docs/LOCAL_DEV.md](docs/LOCAL_DEV.md) — Local development & Kind/Tilt Kubernetes setup (including NixOS prerequisites)
 - [docs/DESIGN.md](docs/DESIGN.md) — Full architecture, rationale, invariants, and phased roadmap

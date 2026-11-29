@@ -34,6 +34,8 @@ Subcommands:
   dev            Stand up LGTM + build/deploy local trimtab:dev container + dashboards + HTML report (skip 40m suite)
   dev-reload     Rebuild & load only trimtab:dev, upgrade chart, and refresh test/e2e/artifacts/dev/report.html
   test           Run scenarios S0..S14 in order, write artifacts + summary.md, exit non-zero on FAIL
+  verify-promrw  Live-verify Prometheus remote_write write_relabel_configs against Kind Mimir
+  verify-otel    Live-verify OTel Collector filter/trimtab --config overlay against Kind Mimir
   scenario <id>  Run a single scenario (e.g. S0, S2, S7, S14) assuming cluster is up & seeded
   reset          Wipe PVC ledger & synthesized file, restore Alloy pass-through and workload env defaults
   artifacts      Print path of latest artifacts directory
@@ -1283,19 +1285,154 @@ cmd_all() {
   cmd_test
 }
 
+ensure_rendered_trimtab_config() {
+  local values_file="$1"
+  local out_yaml="$2"
+  helm template trimtab "${REPO_ROOT}/charts/trimtab" \
+    -n "${TRIMTAB_NAMESPACE}" \
+    -f "${SCRIPT_DIR}/values/trimtab-e2e.yaml" \
+    -f "${values_file}" \
+    -s templates/configmap.yaml \
+    | awk '/^  trimtab\.yaml: \|/{flag=1; next} /^[^ ]/{if(flag) exit} flag{sub(/^    /, ""); print}' > "${out_yaml}"
+}
+
+cmd_verify_promrw() {
+  require_prereqs
+  use_kind_context
+  ensure_curl_pod
+  local pdir="${ARTIFACTS_BASE}/promrw-${RUN_STAMP}"
+  mkdir -p "${pdir}"
+
+  cleanup_promrw() {
+    kubectl delete -f "${SCRIPT_DIR}/values/prometheus-promrw.yaml" --ignore-not-found >/dev/null 2>&1 || true
+    kubectl -n "${TRIMTAB_NAMESPACE}" delete configmap trimtab-e2e-promrw --ignore-not-found >/dev/null 2>&1 || true
+  }
+  trap cleanup_promrw RETURN
+
+  echo ">>> [verify-promrw] Deploying standalone Prometheus (${PROMETHEUS_IMAGE})..."
+  kubectl apply -f "${SCRIPT_DIR}/values/prometheus-promrw.yaml" >/dev/null
+  kubectl -n "${MONITORING_NAMESPACE}" rollout status deployment/prometheus-promrw --timeout=180s
+
+  echo ">>> [verify-promrw] Waiting for baseline series in Mimir tenant 'e2e-promrw'..."
+  wait_mimir_series_nonzero "e2e_unused_big_gauge" 180 "e2e-promrw"
+  wait_mimir_series_nonzero "e2e_used_requests_total" 180 "e2e-promrw"
+
+  echo ">>> [verify-promrw] Synthesizing write_relabel_configs preview with Trimtab..."
+  ensure_rendered_trimtab_config "${SCRIPT_DIR}/values/trimtab-e2e-promrw.yaml" "${pdir}/trimtab.yaml"
+  kubectl -n "${TRIMTAB_NAMESPACE}" create configmap trimtab-e2e-promrw \
+    --from-file=trimtab.yaml="${pdir}/trimtab.yaml" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+  run_trimtab_job "e2e-promrw-synth" "${pdir}/write_relabel_configs.yaml" trimtab-e2e-promrw -- \
+    synth --config /etc/trimtab/trimtab.yaml --target promrw --preview-next --out - --no-state-write
+
+  if ! grep -q "write_relabel_configs:" "${pdir}/write_relabel_configs.yaml"; then
+    echo "ERROR: synthesized promrw artifact missing write_relabel_configs:" >&2
+    cat "${pdir}/write_relabel_configs.yaml" >&2
+    return 1
+  fi
+
+  local base_prom merged_prom
+  base_prom="${pdir}/prometheus-base.yml"
+  merged_prom="${pdir}/prometheus-merged.yml"
+  kubectl -n "${MONITORING_NAMESPACE}" get cm prometheus-promrw-config -o json | jq -r '.data["prometheus.yml"]' > "${base_prom}"
+  sed '/write_relabel_configs: \[\]/d' "${base_prom}" > "${merged_prom}"
+  awk '/^write_relabel_configs:/{found=1} found{print "        " $0}' "${pdir}/write_relabel_configs.yaml" >> "${merged_prom}"
+
+  kubectl -n "${MONITORING_NAMESPACE}" create configmap prometheus-promrw-config \
+    --from-file=prometheus.yml="${merged_prom}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+  local want_hash start_ts pod_name got_hash
+  want_hash="$(sha256sum "${merged_prom}" | awk '{print $1}')"
+  start_ts="$(date +%s)"
+  while true; do
+    pod_name="$(kubectl -n "${MONITORING_NAMESPACE}" get pod -l app=prometheus-promrw -o jsonpath='{.items[0].metadata.name}')"
+    got_hash="$(kubectl -n "${MONITORING_NAMESPACE}" exec "${pod_name}" -- sha256sum /etc/prometheus/prometheus.yml 2>/dev/null | awk '{print $1}' || true)"
+    if [[ "${got_hash}" == "${want_hash}" ]]; then
+      break
+    fi
+    if (( $(date +%s) - start_ts >= 120 )); then
+      echo "ERROR: timed out waiting for prometheus-promrw ConfigMap sync" >&2
+      return 1
+    fi
+    sleep 3
+  done
+
+  cluster_curl -sf -X POST "http://prometheus-promrw.${MONITORING_NAMESPACE}.svc.cluster.local:9090/-/reload" >/dev/null
+  echo ">>> [verify-promrw] Prometheus reloaded cleanly; waiting for dropped family to go stale in tenant 'e2e-promrw'..."
+  wait_mimir_series_zero "e2e_unused_big_gauge" "${STALENESS_WAIT_SECONDS}" "e2e-promrw"
+  wait_mimir_series_nonzero "e2e_used_requests_total" 60 "e2e-promrw"
+  echo ">>> [verify-promrw] PASS: standalone Prometheus remote_write drop verified."
+}
+
+cmd_verify_otel() {
+  require_prereqs
+  use_kind_context
+  ensure_curl_pod
+  local odir="${ARTIFACTS_BASE}/otel-${RUN_STAMP}"
+  mkdir -p "${odir}"
+
+  cleanup_otel() {
+    kubectl delete -f "${SCRIPT_DIR}/values/otel-collector.yaml" --ignore-not-found >/dev/null 2>&1 || true
+    kubectl -n "${TRIMTAB_NAMESPACE}" delete configmap trimtab-e2e-otel --ignore-not-found >/dev/null 2>&1 || true
+  }
+  trap cleanup_otel RETURN
+
+  echo ">>> [verify-otel] Deploying OTel Collector (${OTELCOL_IMAGE})..."
+  kubectl apply -f "${SCRIPT_DIR}/values/otel-collector.yaml" >/dev/null
+  kubectl -n "${MONITORING_NAMESPACE}" rollout status deployment/otel-collector --timeout=180s
+
+  echo ">>> [verify-otel] Waiting for baseline series in Mimir tenant 'e2e-otel'..."
+  wait_mimir_series_nonzero "e2e_unused_big_gauge" 180 "e2e-otel"
+  wait_mimir_series_nonzero "e2e_used_requests_total" 180 "e2e-otel"
+
+  echo ">>> [verify-otel] Synthesizing OTel filter/trimtab overlay with Trimtab..."
+  ensure_rendered_trimtab_config "${SCRIPT_DIR}/values/trimtab-e2e-otel.yaml" "${odir}/trimtab.yaml"
+  kubectl -n "${TRIMTAB_NAMESPACE}" create configmap trimtab-e2e-otel \
+    --from-file=trimtab.yaml="${odir}/trimtab.yaml" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+  run_trimtab_job "e2e-otel-synth" "${odir}/trimtab-rules.yaml" trimtab-e2e-otel -- \
+    synth --config /etc/trimtab/trimtab.yaml --target otel --preview-next --out - --no-state-write
+
+  if grep -q "^service:" "${odir}/trimtab-rules.yaml"; then
+    echo "ERROR: synthesized OTel overlay must NEVER contain a service: block" >&2
+    return 1
+  fi
+  if ! grep -q "filter/trimtab:" "${odir}/trimtab-rules.yaml"; then
+    echo "ERROR: synthesized OTel overlay missing processors.filter/trimtab" >&2
+    cat "${odir}/trimtab-rules.yaml" >&2
+    return 1
+  fi
+
+  kubectl -n "${MONITORING_NAMESPACE}" create configmap trimtab-otel-rules \
+    --from-file=trimtab-rules.yaml="${odir}/trimtab-rules.yaml" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n "${MONITORING_NAMESPACE}" rollout restart deployment/otel-collector >/dev/null
+  kubectl -n "${MONITORING_NAMESPACE}" rollout status deployment/otel-collector --timeout=180s
+
+  echo ">>> [verify-otel] OTel Collector restarted cleanly; waiting for dropped family to go stale in tenant 'e2e-otel'..."
+  wait_mimir_series_zero "e2e_unused_big_gauge" "${STALENESS_WAIT_SECONDS}" "e2e-otel"
+  wait_mimir_series_nonzero "e2e_used_requests_total" 60 "e2e-otel"
+  echo ">>> [verify-otel] PASS: OTel Collector filter/trimtab overlay verified."
+}
+
 case "${1:-help}" in
-  up)         cmd_up ;;
-  build)      cmd_build ;;
-  deploy)     cmd_deploy ;;
-  seed)       cmd_seed ;;
-  dev)        cmd_dev ;;
-  dev-reload) cmd_dev_reload ;;
-  test)       cmd_test ;;
-  scenario)  shift; cmd_scenario "${1:-}" ;;
-  reset)     cmd_reset ;;
-  artifacts) cmd_artifacts ;;
-  down)      cmd_down ;;
-  all)       cmd_all ;;
+  up)            cmd_up ;;
+  build)         cmd_build ;;
+  deploy)        cmd_deploy ;;
+  seed)          cmd_seed ;;
+  dev)           cmd_dev ;;
+  dev-reload)    cmd_dev_reload ;;
+  test)          cmd_test ;;
+  verify-promrw) cmd_verify_promrw ;;
+  verify-otel)   cmd_verify_otel ;;
+  scenario)      shift; cmd_scenario "${1:-}" ;;
+  reset)         cmd_reset ;;
+  artifacts)     cmd_artifacts ;;
+  down)          cmd_down ;;
+  all)           cmd_all ;;
   help|-h|--help) usage ;;
   *)
     echo "ERROR: unknown subcommand '$1'" >&2

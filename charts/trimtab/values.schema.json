@@ -142,6 +142,9 @@
             "tsdbLimit": { "type": "integer", "minimum": 1 },
             "probeFirstSeen": { "type": "boolean" },
             "timeout": { "type": "string" },
+            "queryConcurrency": { "type": "integer", "minimum": 1 },
+            "seriesCountBatchSize": { "type": "integer", "minimum": 1 },
+            "queryRateLimit": { "type": "number", "minimum": 0 },
             "enableCollapseQueries": { "type": ["boolean", "null"] },
             "maxCollapseFamilies": { "type": "integer", "minimum": 1 },
             "namingMode": {
@@ -186,6 +189,8 @@
                 "properties": {
                   "glob": { "type": "string" },
                   "format": { "type": "string" },
+                  "cursorOverlap": { "type": "string" },
+                  "disableIncremental": { "type": "boolean" },
                   "loki": {
                     "type": ["object", "null"],
                     "additionalProperties": true,
@@ -312,7 +317,10 @@
                 }
               }
             },
-            "excludeRegretCallers": { "type": ["array", "null"], "items": { "type": "string" } }
+            "excludeRegretCallers": { "type": ["array", "null"], "items": { "type": "string" } },
+            "allowStaticOnlyDrops": { "type": "boolean" },
+            "staticOnlyAcknowledgeUnused": { "type": ["array", "null"], "items": { "type": "string", "enum": ["dashboards", "rules", "k8s_consumers", "alertmanager", "slo"] } },
+            "staticOnlyMaxDropPercentPerTranche": { "type": "number", "minimum": 0, "maximum": 5 }
           }
         },
         "synthesizer": {
@@ -320,6 +328,7 @@
           "additionalProperties": true,
           "properties": {
             "target": { "type": "string", "enum": ["alloy", "otel", "promrw", "prometheus-remote-write"] },
+            "actionMode": { "type": "string", "enum": ["drop", "quarantine"] },
             "outputPath": { "type": "string" },
             "alloy": {
               "type": ["object", "null"],
@@ -332,6 +341,13 @@
                 "maxTermsPerRule": { "type": "integer", "minimum": 1 }
               }
             },
+            "otel": {
+              "type": ["object", "null"],
+              "additionalProperties": true,
+              "properties": {
+                "quarantineFilterName": { "type": "string" }
+              }
+            },
             "promRW": {
               "type": ["object", "null"],
               "additionalProperties": true,
@@ -339,6 +355,8 @@
                 "mode": { "type": "string", "enum": ["relabel_configs", "remote_write", "prometheus_operator_patch"] },
                 "remoteWriteName": { "type": "string" },
                 "remoteWriteURL": { "type": "string" },
+                "quarantineName": { "type": "string" },
+                "quarantineURL": { "type": "string" },
                 "operatorKind": { "type": "string" },
                 "operatorName": { "type": "string" },
                 "operatorNamespace": { "type": "string" },

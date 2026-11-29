@@ -3,6 +3,8 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -297,4 +299,115 @@ func deepMergeMaps(dst, src map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func TestE2EMultiTargetProfilesValidate(t *testing.T) {
+	chartDir := helmChartDir()
+	e2eValuesDir := filepath.Join("..", "..", "test", "e2e", "values")
+	baseValues := readYAMLMap(t, filepath.Join(chartDir, "values.yaml"))
+
+	profiles := []struct {
+		file       string
+		wantTarget string
+	}{
+		{"trimtab-e2e.yaml", "alloy"},
+		{"trimtab-e2e-promrw.yaml", "promrw"},
+		{"trimtab-e2e-otel.yaml", "otel"},
+	}
+
+	for _, p := range profiles {
+		t.Run(p.file, func(t *testing.T) {
+			override := readYAMLMap(t, filepath.Join(e2eValuesDir, p.file))
+			merged := deepMergeMaps(baseValues, override)
+			cfgBytes, err := yaml.Marshal(merged["config"])
+			if err != nil {
+				t.Fatalf("marshal config: %v", err)
+			}
+			var cfg Config
+			dec := yaml.NewDecoder(bytes.NewReader(cfgBytes))
+			dec.KnownFields(true)
+			if err := dec.Decode(&cfg); err != nil {
+				t.Fatalf("strict decode Config failed for %s: %v", p.file, err)
+			}
+			cfg.ApplyDefaults()
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Config.Validate() failed for %s: %v", p.file, err)
+			}
+			if cfg.Synthesizer.Target != p.wantTarget {
+				t.Fatalf("target = %q, want %q", cfg.Synthesizer.Target, p.wantTarget)
+			}
+		})
+	}
+
+	// Validate Prometheus remote_write E2E manifest insertion-point contract
+	promDocs := decodeMultiDocYAML(t, filepath.Join(e2eValuesDir, "prometheus-promrw.yaml"))
+	if len(promDocs) < 4 {
+		t.Fatalf("expected >=4 K8s docs in prometheus-promrw.yaml, got %d", len(promDocs))
+	}
+	promRaw, _ := os.ReadFile(filepath.Join(e2eValuesDir, "prometheus-promrw.yaml"))
+	promStr := string(promRaw)
+	for _, want := range []string{"write_relabel_configs:", "--web.enable-lifecycle", "X-Scope-OrgID: e2e-promrw"} {
+		if !strings.Contains(promStr, want) {
+			t.Errorf("prometheus-promrw.yaml missing %q", want)
+		}
+	}
+
+	// Validate OTel Collector E2E manifest insertion-point contract (including zero service: in trimtab-otel-rules)
+	otelDocs := decodeMultiDocYAML(t, filepath.Join(e2eValuesDir, "otel-collector.yaml"))
+	if len(otelDocs) < 5 {
+		t.Fatalf("expected >=5 K8s docs in otel-collector.yaml, got %d", len(otelDocs))
+	}
+	var foundRulesCM bool
+	for _, doc := range otelDocs {
+		meta, _ := doc["metadata"].(map[string]any)
+		if doc["kind"] == "ConfigMap" && meta["name"] == "trimtab-otel-rules" {
+			foundRulesCM = true
+			data, _ := doc["data"].(map[string]any)
+			rulesStr, _ := data["trimtab-rules.yaml"].(string)
+			if !strings.Contains(rulesStr, "filter/trimtab:") || !strings.Contains(rulesStr, "__trimtab_noop__") {
+				t.Fatalf("trimtab-otel-rules ConfigMap missing filter/trimtab or __trimtab_noop__: %s", rulesStr)
+			}
+			var parsedRules map[string]any
+			if err := yaml.Unmarshal([]byte(rulesStr), &parsedRules); err != nil {
+				t.Fatalf("parse trimtab-rules.yaml: %v", err)
+			}
+			if _, hasService := parsedRules["service"]; hasService {
+				t.Fatal("trimtab-otel-rules must NEVER define a service: block")
+			}
+		}
+	}
+	if !foundRulesCM {
+		t.Fatal("otel-collector.yaml missing ConfigMap trimtab-otel-rules")
+	}
+	otelRaw, _ := os.ReadFile(filepath.Join(e2eValuesDir, "otel-collector.yaml"))
+	otelStr := string(otelRaw)
+	for _, want := range []string{"--config=file:/etc/otel/base.yaml", "--config=file:/etc/otel/rules/trimtab-rules.yaml", "X-Scope-OrgID: e2e-otel"} {
+		if !strings.Contains(otelStr, want) {
+			t.Errorf("otel-collector.yaml missing %q", want)
+		}
+	}
+}
+
+func decodeMultiDocYAML(t *testing.T, path string) []map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var docs []map[string]any
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode YAML doc in %s: %v", path, err)
+		}
+		if len(doc) > 0 {
+			docs = append(docs, doc)
+		}
+	}
+	return docs
 }

@@ -221,6 +221,76 @@ func TestSynthesizeAlloyGolden(t *testing.T) {
 		}
 		assertGolden(t, "configmap_noop.yaml.golden", artNoop.Content)
 	})
+
+	t.Run("quarantine mode normal, noop, and multi-chunk", func(t *testing.T) {
+		synQ := New(Options{ActionMode: "quarantine"})
+		rep := &metrics.AuditReport{
+			GeneratedAt: auditTime,
+			Summary: metrics.AuditSummary{
+				ActiveTranche:      1,
+				TotalTranches:      4,
+				SynthesizedPercent: 14.8,
+			},
+			Safety: metrics.SafetyGateStatus{
+				QueryLogCoveredDays: 30,
+				RequiredWindowDays:  30,
+			},
+			ActiveDrops: []metrics.Recommendation{
+				{
+					FamilyName: "checkout_legacy_cart_gauge",
+					MetricType: metrics.MetricTypeGauge,
+					Action:     metrics.ActionDropFamily,
+					Series:     42800,
+				},
+				{
+					FamilyName: "orders_deprecated_latency_seconds",
+					MetricType: metrics.MetricTypeHistogram,
+					Action:     metrics.ActionDropFamily,
+					Series:     15068,
+				},
+			},
+		}
+		art, err := synQ.Synthesize(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertGolden(t, "quarantine.alloy.golden", art.Content)
+
+		noopRep := &metrics.AuditReport{
+			GeneratedAt: auditTime,
+			Safety: metrics.SafetyGateStatus{
+				ReportOnly:          true,
+				QueryLogCoveredDays: 3,
+				RequiredWindowDays:  30,
+			},
+		}
+		artNoop, err := synQ.Synthesize(noopRep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertGolden(t, "quarantine_noop.alloy.golden", artNoop.Content)
+
+		// Multi-chunk quarantine uses __tmp_trimtab_quarantine replace+keep fan-in
+		synMulti := New(Options{ActionMode: "quarantine", MaxTermsPerRule: 1})
+		artMulti, err := synMulti.Synthesize(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(artMulti.Content, `target_label  = "__tmp_trimtab_quarantine"`) ||
+			!strings.Contains(artMulti.Content, `source_labels = ["__tmp_trimtab_quarantine"]`) {
+			t.Fatalf("expected multi-chunk __tmp_trimtab_quarantine rules:\n%s", artMulti.Content)
+		}
+
+		// relabel_rules mode with quarantine includes primary drops + commented quarantine keep rules
+		synRulesQ := New(Options{Mode: ModeRelabelRules, ActionMode: "quarantine"})
+		artRulesQ, err := synRulesQ.Synthesize(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(artRulesQ.Content, "Quarantine keep rules") {
+			t.Fatalf("expected commented quarantine rules in relabel_rules mode:\n%s", artRulesQ.Content)
+		}
+	})
 }
 
 func assertGolden(t *testing.T, name, got string) {

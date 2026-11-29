@@ -209,6 +209,92 @@ func TestRenderFormats(t *testing.T) {
 	if !strings.Contains(xssHTML, "&lt;script&gt;alert") {
 		t.Fatal("expected escaped script tag in HTML report")
 	}
+
+	// Stale (0-series) families surface across table, markdown, HTML, JSON, and Prometheus metrics.
+	staleRep := *rep
+	staleRep.Summary.StaleFamilies = 3
+	staleRep.StaleFamilies = []string{"stale_a", "stale_b", "stale_c"}
+	staleTable, err := Render(&staleRep, FormatTable)
+	if err != nil || !strings.Contains(staleTable, "Stale (0-series):     3") {
+		t.Fatalf("table output missing Stale (0-series) line: err=%v\n%s", err, staleTable)
+	}
+	staleMD, err := Render(&staleRep, FormatMarkdown)
+	if err != nil || !strings.Contains(staleMD, "| Stale (0-series) | 3 families |") {
+		t.Fatalf("markdown output missing Stale (0-series) row: err=%v\n%s", err, staleMD)
+	}
+	staleHTML, err := Render(&staleRep, FormatHTML)
+	if err != nil || !strings.Contains(staleHTML, "Stale (0-series): 3") {
+		t.Fatalf("HTML output missing Stale (0-series) text: err=%v", err)
+	}
+	staleJSON, err := Render(&staleRep, FormatJSON)
+	if err != nil || !strings.Contains(staleJSON, `"staleFamilies": 3`) {
+		t.Fatalf("JSON output missing staleFamilies: err=%v", err)
+	}
+	staleProm := RenderPrometheusMetrics(&staleRep, "default")
+	if !strings.Contains(staleProm, `trimtab_stale_families{name="prod-metrics",tenant="default"} 3`) {
+		t.Fatalf("Prometheus metrics missing trimtab_stale_families: %s", staleProm)
+	}
+
+	// P2.6b static-only opt-in banner & quarantine actionMode across all formats.
+	staticRep := *rep
+	staticRep.ActionMode = "quarantine"
+	staticRep.Summary.Confidence = metrics.ConfidenceMedium
+	staticRep.Summary.MaxDropPercentPerTranche = 5.0
+	staticRep.Safety = metrics.SafetyGateStatus{
+		QueryLogConfigured:           false,
+		StaticOnlyMode:               true,
+		StaticOnlyAcknowledgedUnused: []string{"slo"},
+	}
+
+	stTable, err := Render(&staticRep, FormatTable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"STATIC-ONLY OPT-IN",
+		"NO RUNTIME QUERY LOG — STATIC-ONLY OPT-IN (MEDIUM CONFIDENCE)",
+		"Regret Detection are NOT active",
+		"<= 5.0%",
+		"Action Mode: quarantine",
+	} {
+		if !strings.Contains(stTable, want) {
+			t.Errorf("static-only table missing %q:\n%s", want, stTable)
+		}
+	}
+
+	stMD, err := Render(&staticRep, FormatMarkdown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"> [!WARNING]",
+		"NO RUNTIME QUERY LOG — STATIC-ONLY OPT-IN (`MEDIUM` Confidence)",
+		"Action Mode:** `quarantine`",
+		"<= 5.0%",
+	} {
+		if !strings.Contains(stMD, want) {
+			t.Errorf("static-only markdown missing %q:\n%s", want, stMD)
+		}
+	}
+
+	stHTML, err := Render(&staticRep, FormatHTML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"NO RUNTIME QUERY LOG &mdash; STATIC-ONLY OPT-IN (MEDIUM Confidence)",
+		"STATIC-ONLY",
+		"QUARANTINE",
+	} {
+		if !strings.Contains(stHTML, want) {
+			t.Errorf("static-only HTML missing %q", want)
+		}
+	}
+
+	stProm := RenderPrometheusMetrics(&staticRep, "default")
+	if !strings.Contains(stProm, `trimtab_static_only_mode{name="prod-metrics",tenant="default"} 1`) {
+		t.Fatalf("Prometheus metrics missing trimtab_static_only_mode=1: %s", stProm)
+	}
 }
 
 func TestPrometheusMetricsAndBundledGrafanaDashboard(t *testing.T) {

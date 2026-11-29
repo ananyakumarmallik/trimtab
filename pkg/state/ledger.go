@@ -78,12 +78,30 @@ type ActiveDropRecord struct {
 	OTLPName     string             `json:"otlp_name,omitempty"`
 }
 
+// QueryLogFileCursor tracks the last observed file metadata and max log timestamp
+// so unchanged historical rotated files strictly older than scanStart can be skipped.
+type QueryLogFileCursor struct {
+	Size         int64     `json:"size"`
+	ModTime      time.Time `json:"mod_time"`
+	MaxTimestamp time.Time `json:"max_timestamp,omitempty"`
+}
+
+// QueryLogCursor persists per-source high-water scan state for incremental ingestion (P2.4).
+type QueryLogCursor struct {
+	SourceKey     string                        `json:"source_key"`
+	Fingerprint   string                        `json:"fingerprint"`
+	LastScannedAt time.Time                     `json:"last_scanned_at"`
+	UpdatedAt     time.Time                     `json:"updated_at,omitempty"`
+	Files         map[string]QueryLogFileCursor `json:"files,omitempty"`
+}
+
 // Ledger is the persistent .trimtab-state.json State Ledger.
 type Ledger struct {
 	Version          int                         `json:"version"`
 	UpdatedAt        time.Time                   `json:"updated_at"`
 	BaselineCounts   BaselineCounts              `json:"baseline_counts"`
 	QueryLogCoverage QueryLogCoverage            `json:"query_log_coverage"`
+	QueryLogCursors  map[string]*QueryLogCursor  `json:"query_log_cursors,omitempty"`
 	SeenFamilies     map[string]*SeenFamily      `json:"seen_families"`
 	Tranches         []TrancheRecord             `json:"tranches,omitempty"`
 	ActiveDrops      map[string]*ActiveDropRecord `json:"active_drops"`
@@ -94,9 +112,10 @@ type Ledger struct {
 // NewLedger creates an initialized empty State Ledger.
 func NewLedger() *Ledger {
 	return &Ledger{
-		Version:      CurrentSchemaVersion,
-		SeenFamilies: make(map[string]*SeenFamily),
-		ActiveDrops:  make(map[string]*ActiveDropRecord),
+		Version:         CurrentSchemaVersion,
+		QueryLogCursors: make(map[string]*QueryLogCursor),
+		SeenFamilies:    make(map[string]*SeenFamily),
+		ActiveDrops:     make(map[string]*ActiveDropRecord),
 		QueryLogCoverage: QueryLogCoverage{
 			CoveredDates: make(map[string]int),
 		},
@@ -121,6 +140,9 @@ func Load(path string) (*Ledger, error) {
 	}
 	if l.Version == 0 {
 		l.Version = CurrentSchemaVersion
+	}
+	if l.QueryLogCursors == nil {
+		l.QueryLogCursors = make(map[string]*QueryLogCursor)
 	}
 	if l.SeenFamilies == nil {
 		l.SeenFamilies = make(map[string]*SeenFamily)
@@ -328,6 +350,38 @@ func (l *Ledger) UpdateQueryLogCoverage(
 	l.QueryLogCoverage.APIUserQueries = apiUser
 	l.QueryLogCoverage.RuleEvalQueries = ruleEval
 	l.QueryLogCoverage.ExcludedQueries = excluded
+
+	// Prune ancient CoveredDates so long-lived ledgers stay bounded while keeping at least 90d (or 2x window).
+	if !windowEnd.IsZero() {
+		retainWindow := 90 * 24 * time.Hour
+		if window*2 > retainWindow {
+			retainWindow = window * 2
+		}
+		cutoffDay := windowEnd.Add(-retainWindow).UTC().Format("2006-01-02")
+		for date := range l.QueryLogCoverage.CoveredDates {
+			if date < cutoffDay {
+				delete(l.QueryLogCoverage.CoveredDates, date)
+			}
+		}
+	}
+}
+
+// SetQueryLogCursor persists a deep-copied incremental query-log cursor keyed by SourceKey.
+func (l *Ledger) SetQueryLogCursor(cur *QueryLogCursor) {
+	if l == nil || cur == nil || cur.SourceKey == "" {
+		return
+	}
+	if l.QueryLogCursors == nil {
+		l.QueryLogCursors = make(map[string]*QueryLogCursor)
+	}
+	cp := *cur
+	if len(cur.Files) > 0 {
+		cp.Files = make(map[string]QueryLogFileCursor, len(cur.Files))
+		for k, v := range cur.Files {
+			cp.Files[k] = v
+		}
+	}
+	l.QueryLogCursors[cur.SourceKey] = &cp
 }
 
 // PinNeverDrop permanently pins a family to the ledger neverDrop list (e.g. on Regret).

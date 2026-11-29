@@ -38,17 +38,19 @@ cluster_curl() {
 
 mimir_instant_query() {
   local promql="$1"
+  local tenant="${2:-${E2E_TENANT_ID}}"
   cluster_curl -sf -G \
     -A "trimtab/e2e-probe" \
-    -H "X-Scope-OrgID: ${E2E_TENANT_ID}" \
+    -H "X-Scope-OrgID: ${tenant}" \
     --data-urlencode "query=${promql}" \
     "http://mimir.${MONITORING_NAMESPACE}.svc.cluster.local:8080/prometheus/api/v1/query"
 }
 
 mimir_series_count() {
   local metric="$1"
+  local tenant="${2:-${E2E_TENANT_ID}}"
   local resp
-  resp="$(mimir_instant_query "count(${metric})" 2>/dev/null || echo '{"data":{"result":[]}}')"
+  resp="$(mimir_instant_query "count(${metric})" "${tenant}" 2>/dev/null || echo '{"data":{"result":[]}}')"
   jq -r '.data.result[0].value[1] // "0"' <<<"${resp}" 2>/dev/null || echo "0"
 }
 
@@ -70,24 +72,26 @@ loki_query_range() {
 wait_mimir_series_nonzero() {
   local metric="$1"
   local timeout_s="${2:-180}"
-  wait_mimir_series_ge "${metric}" "1" "${timeout_s}"
+  local tenant="${3:-${E2E_TENANT_ID}}"
+  wait_mimir_series_ge "${metric}" "1" "${timeout_s}" "${tenant}"
 }
 
 wait_mimir_series_ge() {
   local metric="$1"
   local min_count="${2:-1}"
   local timeout_s="${3:-180}"
+  local tenant="${4:-${E2E_TENANT_ID}}"
   local start_ts cnt elapsed
   start_ts="$(date +%s)"
   while true; do
-    cnt="$(mimir_series_count "${metric}")"
+    cnt="$(mimir_series_count "${metric}" "${tenant}")"
     if awk -v c="${cnt}" -v m="${min_count}" 'BEGIN{exit !(c >= m)}'; then
-      echo "  [wait] ${metric} active series = ${cnt} (>= ${min_count})"
+      echo "  [wait] ${metric} (tenant=${tenant}) active series = ${cnt} (>= ${min_count})"
       return 0
     fi
     elapsed=$(( $(date +%s) - start_ts ))
     if (( elapsed >= timeout_s )); then
-      echo "ERROR: timed out after ${timeout_s}s waiting for ${metric} series >= ${min_count} in Mimir (last count=${cnt})" >&2
+      echo "ERROR: timed out after ${timeout_s}s waiting for ${metric} (tenant=${tenant}) series >= ${min_count} in Mimir (last count=${cnt})" >&2
       return 1
     fi
     sleep 5
@@ -97,20 +101,21 @@ wait_mimir_series_ge() {
 wait_mimir_series_zero() {
   local metric="$1"
   local timeout_s="${2:-420}"
+  local tenant="${3:-${E2E_TENANT_ID}}"
   local start_ts cnt elapsed
   start_ts="$(date +%s)"
   while true; do
-    cnt="$(mimir_series_count "${metric}")"
+    cnt="$(mimir_series_count "${metric}" "${tenant}")"
     if [[ "${cnt}" == "0" ]]; then
-      echo "  [wait] ${metric} active series dropped to 0 (stale in Mimir after ${elapsed:-0}s)"
+      echo "  [wait] ${metric} (tenant=${tenant}) active series dropped to 0 (stale in Mimir after ${elapsed:-0}s)"
       return 0
     fi
     elapsed=$(( $(date +%s) - start_ts ))
     if (( elapsed >= timeout_s )); then
-      echo "ERROR: timed out after ${timeout_s}s waiting for ${metric} series == 0 in Mimir (last count=${cnt})" >&2
+      echo "ERROR: timed out after ${timeout_s}s waiting for ${metric} (tenant=${tenant}) series == 0 in Mimir (last count=${cnt})" >&2
       return 1
     fi
-    echo "  [wait] ${metric} remaining series=${cnt} (elapsed=${elapsed}s/${timeout_s}s)..."
+    echo "  [wait] ${metric} (tenant=${tenant}) remaining series=${cnt} (elapsed=${elapsed}s/${timeout_s}s)..."
     sleep 15
   done
 }

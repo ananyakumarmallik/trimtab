@@ -1,0 +1,27 @@
+# Managed by Trimtab — DO NOT EDIT MANUALLY
+# Target: Prometheus Operator CRD patch (monitoring.coreos.com/v1)
+# Audit: 2026-11-21 | Coverage: 30/30d | Action: QUARANTINE | Tranche 1 of 4 (14.8% series) | Regrets: 0
+apiVersion: monitoring.coreos.com/v1
+kind: Prometheus
+metadata:
+  name: k8s
+  namespace: monitoring
+spec:
+  remoteWrite:
+    - name: prod-saas
+      url: https://saas.example.com/api/v1/write
+      writeRelabelConfigs:
+        # Prometheus relabel regexes are implicitly anchored.
+        - sourceLabels:
+            - __name__
+          regex: "checkout_legacy_cart_gauge|orders_deprecated_latency_seconds_(bucket|sum|count|created)"
+          action: drop
+    # Secondary quarantine sink (keeps ONLY candidate families)
+    - name: trimtab-quarantine
+      url: http://quarantine-vm.monitoring.svc:8428/api/v1/write
+      writeRelabelConfigs:
+        # Prometheus relabel regexes are implicitly anchored; keeps ONLY quarantined families.
+        - sourceLabels:
+            - __name__
+          regex: "checkout_legacy_cart_gauge|orders_deprecated_latency_seconds_(bucket|sum|count|created)"
+          action: keep

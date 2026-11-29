@@ -45,8 +45,8 @@ For the full matrix of compatible Metrics, Logs, and Traces backends, read-only 
 
 Real production observability pipelines have sharp failure modes. Trimtab treats the following invariants as hard engineering requirements, not optional polish:
 
-### 3.1 Out of the Data Path
-Trimtab never proxies ingestion traffic or mutates metrics in flight. It operates strictly asynchronously in the control/advisory plane.
+### 3.1 Out of the Data Path & Human-in-the-Loop Default
+Trimtab never proxies ingestion traffic or mutates metrics in flight. It operates strictly asynchronously in the control/advisory plane. **Default behavior is always Human-in-the-Loop / Report-Only:** Trimtab never autonomously drops metrics or activates/applies drop rules itself—it always reports findings and lets the user explicitly choose and approve any action (via `trimtab synth --activate` or human-reviewed GitOps PR merge).
 
 ### 3.2 Runtime Query Log Is Mandatory for Any `DROP` (and Cold-Start UX)
 Static analysis of dashboards and rule files is **not** a complete usage surface. Critical metric consumers routinely live outside dashboards and YAML rules:
@@ -56,7 +56,8 @@ Static analysis of dashboards and rule files is **not** a complete usage surface
 - **Mimir/Thanos ruler APIs**, **Sloth/Pyrra SLOs**, ad-hoc scripts, and cron reports.
 
 **Rules:**
-- The **runtime query log** is the only source that observes every consumer. **Without a runtime query log, Trimtab runs strictly in Report-Only mode** and never synthesizes `DROP` rules (`MEDIUM` confidence never triggers a drop).
+- **Strict Default:** The **runtime query log** is the only source that observes every consumer. **Without a runtime query log, Trimtab runs strictly in Report-Only mode** and never synthesizes `DROP` rules (`MEDIUM` confidence never triggers a drop by default).
+- **Planned Pure-SaaS Opt-In (`P2.6b`):** For pure-SaaS telemetry backend users who genuinely have zero server-side query logs, `P2.6b` adds an explicit, high-friction opt-in (`policy.allowStaticOnlyDrops: true`, `false` by default) gated on comprehensive static discovery (Grafana/Perses + Ruler/PromRules + `P2.6` in-cluster K8s consumers + Alertmanager + SLOs), tighter `<=5%` tranche caps, mandatory human GitOps PR approval, a prominent `MEDIUM` confidence / no-regret warning banner, and an optional **shadow / quarantine** routing mode.
 - **Explicit Cold-Start Coverage:** Real clusters rarely have 30 days of query logs on day one. Trimtab tracks `query_log_coverage` (e.g., `3/30 days`) in the **State Ledger** and runs in **report-only mode with projected savings** until `query_log_coverage >= minObservationWindow` and ledger/history coverage satisfies the window.
 - **Retention Handling:** Local Prometheus TSDB retention (often 15d when remote-writing to Mimir/Thanos) is **not** query-log retention. Trimtab warns if local TSDB retention is shorter than `minObservationWindow` and relies on the persistent State Ledger (`first_seen_at`) rather than hard-failing on local TSDB retention.
 - **Query Log Plumbing (Phase 1 vs. Phase 1.1):**
@@ -318,7 +319,8 @@ Once core Trimtab is mature, an optional add-on will parse existing Alloy config
 ### Phase 2 — "OpenCost for Telemetry", K8s Operator, GitOps & Expanded Consumers
 - Per-team attribution resolver chain (metric labels → K8s namespace/workload labels → static/Backstage mappings) and team budgets (`TelemetryBudget` CRD + Prometheus `/metrics` FinOps exporter).
 - `controller-runtime` Kubernetes Operator (`TelemetryAuditPolicy`, `TelemetryBudget`, `TelemetryRecommendation` with `breakGlassUntil`).
-- GitHub & GitLab GitOps PR Actuator (tranched drop PRs, dead recording-rule cleanup PRs, and **automated Regret Revert PRs**).
+- GitHub & GitLab GitOps PR Actuator (tranched drop PRs, dead recording-rule cleanup PRs, and **automated Regret Revert PRs** — always requiring human review/merge; never auto-merged).
+- Pure-SaaS opt-in static-only drop mode (`P2.6b`) with comprehensive static discovery gate, `<=5%` tranche cap, `MEDIUM` confidence / no-regret banner, and optional **shadow / quarantine** routing workflow.
 - Multi-cluster / per-selector drop scoping.
 - Expanded static usage sources: **KEDA `ScaledObject`**, **`prometheus-adapter`**, **Argo Rollouts / Flagger `AnalysisTemplate`**, **Alertmanager configs**, **Perses dashboards**, **Sloth/Pyrra SLOs**, **Mimir/Thanos Ruler API**.
 - Prometheus `remote_write[].write_relabel_configs` synthesizer.

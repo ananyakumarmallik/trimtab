@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -708,6 +709,177 @@ usage:
 		}
 		if !strings.Contains(string(regProm), `trimtab_regret_events_total{name="prod-metrics",tenant="default"} 1`) {
 			t.Fatalf("expected regret counter emitted on exit 3:\n%s", string(regProm))
+		}
+	})
+
+	t.Run("incremental query-log cursor persistence and --full-rescan CLI E2E", func(t *testing.T) {
+		dir := t.TempDir()
+		invPath := filepath.Join(dir, "inv.json")
+		invJSON := `{
+			"metricNames": ["live_m", "dead_m"],
+			"seriesCounts": {"live_m": 900, "dead_m": 100},
+			"firstSeenHints": {"live_m": "2026-10-01T00:00:00Z", "dead_m": "2026-10-01T00:00:00Z"}
+		}`
+		if err := os.WriteFile(invPath, []byte(invJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t1 := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
+		t2 := time.Date(2026, 11, 21, 14, 0, 0, 0, time.UTC)
+		var logs [][2]string
+		for i := 0; i < 48; i++ {
+			ts := t1.Add(-time.Duration(47-i) * time.Hour)
+			logs = append(logs, [2]string{strconv.FormatInt(ts.UnixNano(), 10), `level=info caller=grafana param_query="live_m"`})
+		}
+		var requestedStarts []time.Time
+		lokiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			startNs, _ := strconv.ParseInt(r.URL.Query().Get("start"), 10, 64)
+			endNs, _ := strconv.ParseInt(r.URL.Query().Get("end"), 10, 64)
+			requestedStarts = append(requestedStarts, time.Unix(0, startNs).UTC())
+			var vals [][2]string
+			for _, v := range logs {
+				ns, _ := strconv.ParseInt(v[0], 10, 64)
+				if ns >= startNs && ns <= endNs {
+					vals = append(vals, v)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"resultType": "streams",
+					"result":     []any{map[string]any{"stream": map[string]string{"job": "mimir"}, "values": vals}},
+				},
+			})
+		}))
+		defer lokiSrv.Close()
+
+		statePath := filepath.Join(dir, "state.json")
+		cfgPath := filepath.Join(dir, "trimtab.yaml")
+		cfgYAML := "name: cursor-e2e\nstatePath: " + statePath + "\ninventory:\n  fixturePath: " + invPath + "\nusage:\n  queryLogs:\n    - cursorOverlap: 15m\n      loki:\n        url: " + lokiSrv.URL + "\n        query: '{job=\"mimir\"}'\n        window: 48h\n        chunkSize: 72h\npolicy:\n  minObservationWindow: 48h\n  soakWindow: 15m\nsynthesizer:\n  target: alloy\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1: Cold scan populates ledger.QueryLogCursors
+		var out1, err1 bytes.Buffer
+		if code := run([]string{"analyze", "--config", cfgPath, "--format", "json", "--now", "2026-11-21T12:00:00Z"}, &out1, &err1); code != 0 {
+			t.Fatalf("run 1 failed: code=%d err=%s", code, err1.String())
+		}
+		ledger1, err := state.Load(statePath)
+		if err != nil || len(ledger1.QueryLogCursors) != 1 {
+			t.Fatalf("expected 1 persisted query_log_cursor after run 1, err=%v cursors=%+v", err, ledger1.QueryLogCursors)
+		}
+
+		// Append delta entries at steady ~1/hr rate for Run 2 (12:00..16:00)
+		for _, ts := range []time.Time{t2.Add(-3 * time.Hour), t2.Add(-2 * time.Hour), t2.Add(-time.Hour), t2, t2.Add(time.Hour)} {
+			logs = append(logs, [2]string{strconv.FormatInt(ts.UnixNano(), 10), `level=info caller=grafana param_query="live_m"`})
+		}
+
+		// Run 2: Incremental scan uses cursor (start == t1 - 15m) and does NOT trip baseline drift
+		requestedStarts = nil
+		var out2, err2 bytes.Buffer
+		if code := run([]string{"analyze", "--config", cfgPath, "--format", "json", "--now", "2026-11-21T16:00:00Z"}, &out2, &err2); code != 0 {
+			t.Fatalf("run 2 failed: code=%d err=%s", code, err2.String())
+		}
+		if len(requestedStarts) != 1 || !requestedStarts[0].Equal(t1.Add(-15*time.Minute)) {
+			t.Fatalf("run 2 should scan from cursor-overlap (%v), got %v", t1.Add(-15*time.Minute), requestedStarts)
+		}
+		var rep2 metrics.AuditReport
+		if err := json.Unmarshal(out2.Bytes(), &rep2); err != nil {
+			t.Fatal(err)
+		}
+		if rep2.Safety.BaselineDriftDetected || rep2.Safety.ReportOnly {
+			t.Fatalf("incremental run 2 should stay steady and eligible, got safety=%+v", rep2.Safety)
+		}
+
+		// Run 3: --full-rescan bypasses cursor and scans full 48h window
+		requestedStarts = nil
+		var out3, err3 bytes.Buffer
+		if code := run([]string{"analyze", "--config", cfgPath, "--format", "json", "--full-rescan", "--now", "2026-11-21T16:00:00Z"}, &out3, &err3); code != 0 {
+			t.Fatalf("run 3 --full-rescan failed: code=%d err=%s", code, err3.String())
+		}
+		wantFullStart := time.Date(2026, 11, 19, 16, 0, 0, 0, time.UTC)
+		if len(requestedStarts) != 1 || !requestedStarts[0].Equal(wantFullStart) {
+			t.Fatalf("--full-rescan should scan from %v, got %v", wantFullStart, requestedStarts)
+		}
+	})
+
+	t.Run("static-only opt-in + quarantine mode CLI E2E", func(t *testing.T) {
+		dir := t.TempDir()
+		invPath := filepath.Join(dir, "inv.json")
+		invJSON := `{
+			"metricNames": ["live_m", "dead_small_m", "dead_over5_m"],
+			"seriesCounts": {"live_m": 900, "dead_small_m": 45, "dead_over5_m": 55},
+			"firstSeenHints": {
+				"live_m": "2026-10-01T00:00:00Z",
+				"dead_small_m": "2026-10-01T00:00:00Z",
+				"dead_over5_m": "2026-10-01T00:00:00Z"
+			}
+		}`
+		if err := os.WriteFile(invPath, []byte(invJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dashDir := filepath.Join(dir, "dashboards")
+		if err := os.MkdirAll(dashDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dashDir, "app.json"), []byte(`{"uid":"app","title":"App","panels":[{"targets":[{"expr":"live_m"}]}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rulesPath := filepath.Join(dir, "rules.yaml")
+		if err := os.WriteFile(rulesPath, []byte("groups:\n  - name: g\n    rules:\n      - alert: A\n        expr: live_m > 0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dir, "state.json")
+		alloyOut := filepath.Join(dir, "trimtab.alloy")
+		cfgPath := filepath.Join(dir, "trimtab.yaml")
+		cfgYAML := "name: saas-static\nstatePath: " + statePath + "\ninventory:\n  fixturePath: " + invPath + "\nusage:\n  grafana:\n    dashboardsDir: " + dashDir + "\n  promRules:\n    - " + rulesPath + "\npolicy:\n  allowStaticOnlyDrops: true\n  staticOnlyAcknowledgeUnused: [k8s_consumers, alertmanager, slo]\n  staticOnlyMaxDropPercentPerTranche: 5.0\nsynthesizer:\n  target: alloy\n  actionMode: quarantine\n  outputPath: " + alloyOut + "\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. analyze stays observation-only and prints prominent MEDIUM confidence / no-regret warning banner
+		var outAn, errAn bytes.Buffer
+		if code := run([]string{"analyze", "--config", cfgPath, "--now", nowFlag}, &outAn, &errAn); code != 0 {
+			t.Fatalf("static-only analyze failed: code=%d err=%s", code, errAn.String())
+		}
+		for _, want := range []string{
+			"STATIC-ONLY OPT-IN",
+			"MEDIUM confidence",
+			"Action Mode: quarantine",
+			"cap: 5.0%/tranche",
+			"dead_small_m",
+		} {
+			if !strings.Contains(outAn.String(), want) {
+				t.Errorf("analyze output missing %q:\n%s", want, outAn.String())
+			}
+		}
+		lAfterAn, err := state.Load(statePath)
+		if err != nil || len(lAfterAn.ActiveDrops) != 0 {
+			t.Fatalf("static-only analyze must stay observation-only, got active=%+v err=%v", lAfterAn.ActiveDrops, err)
+		}
+
+		// 2. synth --activate drops only dead_small_m (4.5% <= 5%) and synthesizes Alloy quarantine module
+		var outSyn, errSyn bytes.Buffer
+		if code := run([]string{"synth", "--config", cfgPath, "--activate", "--now", nowFlag}, &outSyn, &errSyn); code != 0 {
+			t.Fatalf("static-only quarantine synth failed: code=%d err=%s", code, errSyn.String())
+		}
+		alloyBytes, err := os.ReadFile(alloyOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		alloyStr := string(alloyBytes)
+		for _, want := range []string{
+			`argument "quarantine_forward_to"`,
+			`prometheus.relabel "trimtab_quarantine"`,
+			`dead_small_m`,
+		} {
+			if !strings.Contains(alloyStr, want) {
+				t.Errorf("generated quarantine alloy missing %q:\n%s", want, alloyStr)
+			}
+		}
+		if strings.Contains(alloyStr, "dead_over5_m") {
+			t.Fatalf("dead_over5_m (5.5%%) must NOT be dropped under 5.0%% static-only tranche cap:\n%s", alloyStr)
 		}
 	})
 }

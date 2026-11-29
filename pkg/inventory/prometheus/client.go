@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"trimtab.io/trimtab/pkg/config"
@@ -226,9 +227,12 @@ func buildCollapseEstimate(dropped []string, current, collapsed int, isSingle bo
 
 // HTTPClient implements Prometheus / Mimir inventory fetching and bounded `without` collapse queries.
 type HTTPClient struct {
-	hc        *httpclient.Client
-	selector  string
-	tsdbLimit int
+	hc          *httpclient.Client
+	selector    string
+	tsdbLimit   int
+	concurrency int
+	batchSize   int
+	limiter     *rateLimiter
 }
 
 // NewHTTPClient builds a Prometheus/Mimir HTTPClient backed by pkg/httpclient.
@@ -253,14 +257,28 @@ func NewHTTPClient(cfg config.InventoryConfig) (*HTTPClient, error) {
 	if tsdbLimit <= 0 {
 		tsdbLimit = 10000
 	}
+	concurrency := cfg.QueryConcurrency
+	if concurrency <= 0 {
+		concurrency = 4
+	}
+	batchSize := cfg.SeriesCountBatchSize
+	if batchSize <= 0 {
+		batchSize = 50
+	}
 	return &HTTPClient{
-		hc:        hc,
-		selector:  normalizeSelector(cfg.Selector),
-		tsdbLimit: tsdbLimit,
+		hc:          hc,
+		selector:    normalizeSelector(cfg.Selector),
+		tsdbLimit:   tsdbLimit,
+		concurrency: concurrency,
+		batchSize:   batchSize,
+		limiter:     newRateLimiter(cfg.QueryRateLimit),
 	}, nil
 }
 
 func (c *HTTPClient) get(ctx context.Context, endpoint string) ([]byte, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
+		return nil, fmt.Errorf("prometheus rate limit: %w", err)
+	}
 	body, err := c.hc.Get(ctx, endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("prometheus %w", err)
@@ -425,22 +443,45 @@ func FetchHTTP(ctx context.Context, cfg config.InventoryConfig, window time.Dura
 
 	if cfg.CollapseQueriesEnabled() {
 		topMetrics := topMetricsBySeries(snap.SeriesCounts, cfg.MaxCollapseFamilies)
-		for _, m := range topMetrics {
-			lblQ := url.Values{}
-			if client.selector != "" {
-				lblQ.Add("match[]", fmt.Sprintf(`{__name__=%q,%s}`, m, client.selector))
-			} else {
-				lblQ.Add("match[]", m)
+		if len(topMetrics) > 0 {
+			workers := client.concurrency
+			if workers > len(topMetrics) {
+				workers = len(topMetrics)
 			}
-			if body, err := client.get(ctx, "/api/v1/labels?"+lblQ.Encode()); err == nil {
-				var lResp struct {
-					Status string   `json:"status"`
-					Data   []string `json:"data"`
-				}
-				if err := json.Unmarshal(body, &lResp); err == nil {
-					snap.MetricLabels[m] = lResp.Data
-				}
+			ch := make(chan string, len(topMetrics))
+			for _, m := range topMetrics {
+				ch <- m
 			}
+			close(ch)
+
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for m := range ch {
+						lblQ := url.Values{}
+						if client.selector != "" {
+							lblQ.Add("match[]", fmt.Sprintf(`{__name__=%q,%s}`, m, client.selector))
+						} else {
+							lblQ.Add("match[]", m)
+						}
+						if body, err := client.get(ctx, "/api/v1/labels?"+lblQ.Encode()); err == nil {
+							var lResp struct {
+								Status string   `json:"status"`
+								Data   []string `json:"data"`
+							}
+							if err := json.Unmarshal(body, &lResp); err == nil {
+								mu.Lock()
+								snap.MetricLabels[m] = lResp.Data
+								mu.Unlock()
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
 		}
 	}
 
@@ -453,55 +494,109 @@ func (c *HTTPClient) populateSeriesCountsByQuery(ctx context.Context, nameSet ma
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	if len(names) == 0 {
+		return nil
+	}
 
-	const batchSize = 50
+	batchSize := c.batchSize
+	if batchSize <= 0 {
+		batchSize = 50
+	}
+	var batches [][]string
 	for i := 0; i < len(names); i += batchSize {
 		end := i + batchSize
 		if end > len(names) {
 			end = len(names)
 		}
-		escaped := make([]string, 0, end-i)
-		for _, n := range names[i:end] {
-			escaped = append(escaped, regexp.QuoteMeta(n))
-		}
-		nameMatcher := fmt.Sprintf(`__name__=~"%s"`, strings.Join(escaped, "|"))
-		selector := nameMatcher
-		if c.selector != "" {
-			selector = c.selector + "," + nameMatcher
-		}
-		expr := fmt.Sprintf(`count by (__name__) ({%s})`, selector)
-
-		q := url.Values{}
-		q.Set("query", expr)
-		body, err := c.get(ctx, "/api/v1/query?"+q.Encode())
-		if err != nil {
-			return err
-		}
-		var resp struct {
-			Status string `json:"status"`
-			Data   struct {
-				Result []struct {
-					Metric map[string]string `json:"metric"`
-					Value  [2]any            `json:"value"`
-				} `json:"result"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(body, &resp); err != nil {
-			return err
-		}
-		for _, item := range resp.Data.Result {
-			name := item.Metric["__name__"]
-			if name == "" {
-				continue
-			}
-			if valStr, ok := item.Value[1].(string); ok {
-				if f, err := strconv.ParseFloat(valStr, 64); err == nil {
-					dst[name] = int(math.Round(f))
-				}
-			}
-		}
+		batches = append(batches, names[i:end])
 	}
-	return nil
+
+	workers := c.concurrency
+	if workers <= 0 {
+		workers = 4
+	}
+	if workers > len(batches) {
+		workers = len(batches)
+	}
+
+	batchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan []string, len(batches))
+	for _, b := range batches {
+		ch <- b
+	}
+	close(ch)
+
+	var (
+		mu       sync.Mutex
+		errOnce  sync.Once
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for batch := range ch {
+				if batchCtx.Err() != nil {
+					return
+				}
+				escaped := make([]string, 0, len(batch))
+				for _, n := range batch {
+					escaped = append(escaped, regexp.QuoteMeta(n))
+				}
+				nameMatcher := fmt.Sprintf(`__name__=~"%s"`, strings.Join(escaped, "|"))
+				selector := nameMatcher
+				if c.selector != "" {
+					selector = c.selector + "," + nameMatcher
+				}
+				expr := fmt.Sprintf(`count by (__name__) ({%s})`, selector)
+
+				q := url.Values{}
+				q.Set("query", expr)
+				body, err := c.get(batchCtx, "/api/v1/query?"+q.Encode())
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				var resp struct {
+					Status string `json:"status"`
+					Data   struct {
+						Result []struct {
+							Metric map[string]string `json:"metric"`
+							Value  [2]any            `json:"value"`
+						} `json:"result"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(body, &resp); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				mu.Lock()
+				for _, item := range resp.Data.Result {
+					name := item.Metric["__name__"]
+					if name == "" {
+						continue
+					}
+					if valStr, ok := item.Value[1].(string); ok {
+						if f, err := strconv.ParseFloat(valStr, 64); err == nil {
+							dst[name] = int(math.Round(f))
+						}
+					}
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func topMetricsBySeries(counts map[string]int, limit int) []string {
@@ -560,14 +655,44 @@ func (c *HTTPClient) EstimateCollapse(ctx context.Context, metricName string, un
 	}
 	combined := buildCollapseEstimate(sortedUnused, currentSeries, combinedCount, len(sortedUnused) == 1, combinedQuery)
 
-	var singles []metrics.LabelCollapseEstimate
-	for _, lbl := range sortedUnused {
-		q := formatWithoutQuery(targetExpr, []string{lbl})
-		cnt, err := c.instantScalar(ctx, q)
-		if err != nil {
-			continue
+	results := make([]*metrics.LabelCollapseEstimate, len(sortedUnused))
+	if len(sortedUnused) > 0 {
+		workers := c.concurrency
+		if workers <= 0 {
+			workers = 4
 		}
-		singles = append(singles, *buildCollapseEstimate([]string{lbl}, currentSeries, cnt, true, q))
+		if workers > len(sortedUnused) {
+			workers = len(sortedUnused)
+		}
+		ch := make(chan int, len(sortedUnused))
+		for i := range sortedUnused {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range ch {
+					lbl := sortedUnused[idx]
+					q := formatWithoutQuery(targetExpr, []string{lbl})
+					cnt, err := c.instantScalar(ctx, q)
+					if err != nil {
+						continue
+					}
+					results[idx] = buildCollapseEstimate([]string{lbl}, currentSeries, cnt, true, q)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	singles := make([]metrics.LabelCollapseEstimate, 0, len(sortedUnused))
+	for _, est := range results {
+		if est != nil {
+			singles = append(singles, *est)
+		}
 	}
 	return combined, singles, nil
 }

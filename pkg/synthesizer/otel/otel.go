@@ -9,12 +9,31 @@ import (
 	"trimtab.io/trimtab/pkg/synthesizer"
 )
 
-// Synthesizer generates an OpenTelemetry Collector `--config` overlay (`trimtab-rules.yaml`)
-// defining only `processors.filter/trimtab` (NEVER a `service:` block) per DESIGN §7.2.
-type Synthesizer struct{}
+// Options configures OpenTelemetry Collector rule synthesis.
+type Options struct {
+	ActionMode           string // "drop" (default) or "quarantine"
+	QuarantineFilterName string // default "filter/trimtab_quarantine"
+}
 
-func New() *Synthesizer {
-	return &Synthesizer{}
+// Synthesizer generates an OpenTelemetry Collector `--config` overlay (`trimtab-rules.yaml`)
+// defining only `processors.filter/trimtab` (and optional quarantine filter; NEVER a `service:` block) per DESIGN §7.2.
+type Synthesizer struct {
+	opts Options
+}
+
+func New(opts ...Options) *Synthesizer {
+	var o Options
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	if o.ActionMode == "" {
+		o.ActionMode = "drop"
+	}
+	o.ActionMode = strings.ToLower(strings.TrimSpace(o.ActionMode))
+	if o.QuarantineFilterName == "" {
+		o.QuarantineFilterName = "filter/trimtab_quarantine"
+	}
+	return &Synthesizer{opts: o}
 }
 
 func (s *Synthesizer) Name() string {
@@ -41,6 +60,11 @@ func (s *Synthesizer) Capabilities() metrics.Capabilities {
 func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.GeneratedArtifact, error) {
 	if report == nil {
 		return nil, fmt.Errorf("otel synthesizer requires non-nil AuditReport")
+	}
+	switch s.opts.ActionMode {
+	case "", "drop", "quarantine":
+	default:
+		return nil, fmt.Errorf("otel unsupported actionMode %q (expected \"drop\" or \"quarantine\")", s.opts.ActionMode)
 	}
 
 	auditDate := report.GeneratedAt.UTC().Format("2006-01-02")
@@ -92,13 +116,26 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 		droppedSeries += rec.Series
 	}
 
+	quarantine := s.opts.ActionMode == "quarantine"
+
 	var b strings.Builder
 	b.WriteString("# Managed by Trimtab — DO NOT EDIT MANUALLY\n")
 	b.WriteString("# Never defines `service:` so user pipeline lists are never overwritten.\n")
 	if report.Safety.ReportOnly || report.Safety.Blocked {
+		modeStr := "NO-OP (0 drops synthesized)"
+		if quarantine {
+			modeStr = "NO-OP / QUARANTINE-EMPTY (0 drops synthesized)"
+		}
 		fmt.Fprintf(&b,
-			"# Audit: %s | Coverage: %.0f/%.0fd | Mode: NO-OP (0 drops synthesized) | Regrets: %d\n",
-			auditDate, report.Safety.QueryLogCoveredDays, report.Safety.RequiredWindowDays, len(report.Regrets),
+			"# Audit: %s | Coverage: %.0f/%.0fd | Mode: %s | Regrets: %d\n",
+			auditDate, report.Safety.QueryLogCoveredDays, report.Safety.RequiredWindowDays, modeStr, len(report.Regrets),
+		)
+	} else if quarantine {
+		fmt.Fprintf(&b,
+			"# Audit: %s | Coverage: %.0f/%.0fd | Action: QUARANTINE | Tranche %d of %d (%.1f%% series) | Regrets: %d\n",
+			auditDate, report.Safety.QueryLogCoveredDays, report.Safety.RequiredWindowDays,
+			report.Summary.ActiveTranche, report.Summary.TotalTranches,
+			report.Summary.SynthesizedPercent, len(report.Regrets),
 		)
 	} else {
 		fmt.Fprintf(&b,
@@ -125,9 +162,26 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 				v.rec.Reason, v.rec.Series,
 				report.Summary.ActiveTranche, report.Summary.TotalTranches,
 			)
-			escaped := strings.ReplaceAll(v.otlpName, `\`, `\\`)
-			escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+			escaped := escapeOTTLString(v.otlpName)
 			fmt.Fprintf(&b, "        - 'name == \"%s\"'\n", escaped)
+		}
+	}
+
+	if quarantine {
+		fmt.Fprintf(&b, "  %s:\n", s.opts.QuarantineFilterName)
+		b.WriteString("    error_mode: ignore\n")
+		b.WriteString("    metrics:\n")
+		b.WriteString("      metric:\n")
+		if len(verified) == 0 {
+			b.WriteString("        # No active quarantine candidates — drop all metrics on quarantine pipeline\n")
+			b.WriteString("        - 'name != \"__trimtab_noop__\"'\n")
+		} else {
+			b.WriteString("        # Drops everything EXCEPT quarantined candidates on secondary quarantine pipeline\n")
+			clauses := make([]string, 0, len(verified))
+			for _, v := range verified {
+				clauses = append(clauses, fmt.Sprintf(`name != "%s"`, escapeOTTLString(v.otlpName)))
+			}
+			fmt.Fprintf(&b, "        - '%s'\n", strings.Join(clauses, " and "))
 		}
 	}
 
@@ -139,6 +193,11 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 		DroppedSeries:     droppedSeries,
 		SkippedAdvisories: skipped,
 	}, nil
+}
+
+func escapeOTTLString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `"`, `\"`)
 }
 
 func resolveDeterministicOTLPName(rec metrics.Recommendation) (string, bool) {

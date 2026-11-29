@@ -27,6 +27,10 @@ config:
   inventory:
     prometheusURL: https://prometheus.monitoring.svc:9090
     probeFirstSeen: false
+    # Live-scale query controls (tune down queryRateLimit if Prometheus/Mimir enforces strict RPS quotas):
+    queryConcurrency: 4
+    seriesCountBatchSize: 50
+    queryRateLimit: 0
     auth:
       bearerTokenEnv: PROMETHEUS_BEARER_TOKEN
       # tls:

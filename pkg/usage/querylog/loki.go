@@ -12,6 +12,7 @@ import (
 	"trimtab.io/trimtab/pkg/config"
 	"trimtab.io/trimtab/pkg/httpclient"
 	"trimtab.io/trimtab/pkg/metrics"
+	"trimtab.io/trimtab/pkg/state"
 	"trimtab.io/trimtab/pkg/usage/promql"
 )
 
@@ -27,14 +28,18 @@ type lokiQueryRangeResp struct {
 }
 
 // readLokiSource implements the Loki-backed query-log source (DESIGN §3.2) with unified auth,
-// forward pagination within chunks, Mimir param_query/param_match[] parsing, and self-query exclusion.
+// forward pagination within chunks, Mimir param_query/param_match[] parsing, incremental cursors, and self-query exclusion.
 func readLokiSource(
 	ctx context.Context,
+	idx int,
+	srcCfg config.QueryLogSourceConfig,
 	cfg *config.LokiQueryLogConfig,
 	matcher *excludeMatcher,
 	cache map[string]*promql.ExtractResult,
 	policyWindow time.Duration,
 	now time.Time,
+	cursors map[string]*state.QueryLogCursor,
+	fullRescan bool,
 	res *Result,
 ) error {
 	if cfg.Query == "" {
@@ -46,9 +51,6 @@ func readLokiSource(
 	}
 	if window <= 0 {
 		window = 30 * 24 * time.Hour
-	}
-	if window > res.RequestedWindow {
-		res.RequestedWindow = window
 	}
 	chunk := cfg.ChunkSize.Duration()
 	if chunk <= 0 {
@@ -85,18 +87,56 @@ func readLokiSource(
 	}
 	res.Warnings = append(res.Warnings, client.Warnings()...)
 
-	end := now.UTC()
-	start := end.Add(-window)
+	key := lokiSourceKey(idx, cfg)
+	fp := lokiFingerprint(cfg, window)
+	var prev *state.QueryLogCursor
+	if cursors != nil {
+		prev = cursors[key]
+	}
 
-	for cur := start; cur.Before(end); {
+	end := now.UTC()
+	fullStart := end.Add(-window)
+	overlap := effectiveCursorOverlap(srcCfg.CursorOverlap.Duration(), window)
+	scanStart, incremental, resetReason := resolveIncrementalWindow(prev, fp, fullStart, end, overlap, fullRescan, srcCfg.DisableIncremental)
+	if resetReason != "" {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("querylog %s: resetting incremental cursor (%s); running full scan", key, resetReason))
+	}
+
+	if effectiveSpan := end.Sub(scanStart); effectiveSpan > res.RequestedWindow {
+		res.RequestedWindow = effectiveSpan
+	}
+
+	var srcMaxTS time.Time
+	for cur := scanStart; cur.Before(end); {
 		chunkEnd := cur.Add(chunk)
 		if chunkEnd.After(end) {
 			chunkEnd = end
 		}
-		if err := fetchLokiChunk(ctx, client, cfg, cur, chunkEnd, limit, maxPages, matcher, cache, res); err != nil {
+		if err := fetchLokiChunk(ctx, client, cfg, cur, chunkEnd, limit, maxPages, matcher, cache, &srcMaxTS, res); err != nil {
 			return err
 		}
 		cur = chunkEnd
+	}
+
+	if incremental {
+		res.IncrementalSources++
+	}
+	if !srcCfg.DisableIncremental {
+		lastScanned := srcMaxTS
+		if !end.IsZero() && lastScanned.After(end) {
+			lastScanned = end
+		}
+		if lastScanned.IsZero() && incremental && prev != nil {
+			lastScanned = prev.LastScannedAt
+		}
+		if !lastScanned.IsZero() {
+			res.UpdatedCursors[key] = &state.QueryLogCursor{
+				SourceKey:     key,
+				Fingerprint:   fp,
+				LastScannedAt: lastScanned,
+				UpdatedAt:     end,
+			}
+		}
 	}
 	return nil
 }
@@ -109,6 +149,7 @@ func fetchLokiChunk(
 	limit, maxPages int,
 	matcher *excludeMatcher,
 	cache map[string]*promql.ExtractResult,
+	maxObservedTS *time.Time,
 	res *Result,
 ) error {
 	curStartNs := start.UnixNano()
@@ -145,6 +186,9 @@ func fetchLokiChunk(
 					maxTS = ns
 				}
 				lineTS := time.Unix(0, ns).UTC()
+				if maxObservedTS != nil && lineTS.After(*maxObservedTS) {
+					*maxObservedTS = lineTS
+				}
 				line := strings.TrimSpace(pair[1])
 				if line == "" {
 					continue
@@ -177,7 +221,7 @@ func fetchLokiChunk(
 }
 
 func ingestLokiJSONLine(raw []byte, fallbackTS time.Time, matcher *excludeMatcher, cache map[string]*promql.ExtractResult, res *Result) {
-	ingestJSONLine(raw, "auto", "loki", fallbackTS, matcher, cache, res)
+	ingestJSONLine(raw, "auto", "loki", fallbackTS, time.Time{}, nil, matcher, cache, res)
 }
 
 func ingestMimirLogfmtLine(line string, ts time.Time, matcher *excludeMatcher, cache map[string]*promql.ExtractResult, res *Result) {

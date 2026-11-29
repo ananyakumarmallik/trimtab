@@ -89,6 +89,7 @@ Common Flags:
   --accept-baseline-shift        Acknowledge >20% source object count drop and update baseline
   --confirm-tranche              Explicitly confirm active pending_confirmation tranche and start soak timer
   --resolve-regret               Clear blocked_regret state after reverted rules are applied and reviewed
+  --full-rescan                  Bypass persisted incremental query-log cursors and rescan full window
   --activate                     (synth only) Explicitly activate the next eligible tranche into pending_confirmation
   --preview-next                 (synth only) Preview next eligible tranche rules without mutating State Ledger tranches
   --no-state-write               Do not persist updates to the State Ledger (dry-run)
@@ -121,6 +122,7 @@ func runAnalyze(args []string, stdout, stderr io.Writer, synthOnly bool) int {
 		acceptBaselineShift bool
 		confirmTranche      bool
 		resolveRegret       bool
+		fullRescan          bool
 		activateTranche     bool
 		previewNext         bool
 		noStateWrite        bool
@@ -136,6 +138,7 @@ func runAnalyze(args []string, stdout, stderr io.Writer, synthOnly bool) int {
 	fs.BoolVar(&acceptBaselineShift, "accept-baseline-shift", false, "Acknowledge baseline drift and update stored counts")
 	fs.BoolVar(&confirmTranche, "confirm-tranche", false, "Explicitly confirm active pending_confirmation tranche and start soak")
 	fs.BoolVar(&resolveRegret, "resolve-regret", false, "Clear blocked_regret state after collector revert and review")
+	fs.BoolVar(&fullRescan, "full-rescan", false, "Bypass incremental query-log cursors and rescan full window")
 	fs.BoolVar(&noStateWrite, "no-state-write", false, "Do not persist State Ledger updates")
 	fs.StringVar(&nowStr, "now", "", "Override current UTC time (RFC3339)")
 	if synthOnly {
@@ -204,7 +207,14 @@ func runAnalyze(args []string, stdout, stderr io.Writer, synthOnly bool) int {
 	// 2. Usage sources (hard fetch errors fail-closed via HardFetchErrors per Invariant #4)
 	var hardErrors []string
 
-	qlRes, err := querylog.ReadSources(ctx, cfg.Usage.QueryLogs, cfg.Policy.ExcludeSources, window, now)
+	qlRes, err := querylog.ReadSourcesWithOptions(ctx, querylog.ReadOptions{
+		Sources:    cfg.Usage.QueryLogs,
+		Excludes:   cfg.Policy.ExcludeSources,
+		Window:     window,
+		Now:        now,
+		Cursors:    ledger.QueryLogCursors,
+		FullRescan: fullRescan,
+	})
 	if err != nil {
 		hardErrors = append(hardErrors, fmt.Sprintf("query logs: %v", err))
 		qlRes = &querylog.Result{Configured: len(cfg.Usage.QueryLogs) > 0}
@@ -392,33 +402,36 @@ func runAnalyze(args []string, stdout, stderr io.Writer, synthOnly bool) int {
 }
 
 func selectSynthesizer(sc config.SynthesizerConfig) (synthesizer.Synthesizer, error) {
+	actionMode := strings.ToLower(strings.TrimSpace(sc.ActionMode))
 	switch strings.ToLower(strings.TrimSpace(sc.Target)) {
 	case "", "alloy":
-		var opts alloy.Options
+		opts := alloy.Options{ActionMode: actionMode}
 		if sc.Alloy != nil {
-			opts = alloy.Options{
-				Mode:               alloy.Mode(sc.Alloy.Mode),
-				ConfigMapName:      sc.Alloy.ConfigMapName,
-				ConfigMapNamespace: sc.Alloy.ConfigMapNamespace,
-				ConfigMapKey:       sc.Alloy.ConfigMapKey,
-				MaxTermsPerRule:    sc.Alloy.MaxTermsPerRule,
-			}
+			opts.Mode = alloy.Mode(sc.Alloy.Mode)
+			opts.ConfigMapName = sc.Alloy.ConfigMapName
+			opts.ConfigMapNamespace = sc.Alloy.ConfigMapNamespace
+			opts.ConfigMapKey = sc.Alloy.ConfigMapKey
+			opts.MaxTermsPerRule = sc.Alloy.MaxTermsPerRule
 		}
 		return alloy.New(opts), nil
 	case "otel":
-		return otel.New(), nil
+		opts := otel.Options{ActionMode: actionMode}
+		if sc.OTel != nil {
+			opts.QuarantineFilterName = sc.OTel.QuarantineFilterName
+		}
+		return otel.New(opts), nil
 	case "promrw", "prometheus-remote-write":
-		var opts promrw.Options
+		opts := promrw.Options{ActionMode: actionMode}
 		if sc.PromRW != nil {
-			opts = promrw.Options{
-				Mode:              promrw.Mode(sc.PromRW.Mode),
-				RemoteWriteName:   sc.PromRW.RemoteWriteName,
-				RemoteWriteURL:    sc.PromRW.RemoteWriteURL,
-				OperatorKind:      sc.PromRW.OperatorKind,
-				OperatorName:      sc.PromRW.OperatorName,
-				OperatorNamespace: sc.PromRW.OperatorNamespace,
-				MaxTermsPerRule:   sc.PromRW.MaxTermsPerRule,
-			}
+			opts.Mode = promrw.Mode(sc.PromRW.Mode)
+			opts.RemoteWriteName = sc.PromRW.RemoteWriteName
+			opts.RemoteWriteURL = sc.PromRW.RemoteWriteURL
+			opts.QuarantineName = sc.PromRW.QuarantineName
+			opts.QuarantineURL = sc.PromRW.QuarantineURL
+			opts.OperatorKind = sc.PromRW.OperatorKind
+			opts.OperatorName = sc.PromRW.OperatorName
+			opts.OperatorNamespace = sc.PromRW.OperatorNamespace
+			opts.MaxTermsPerRule = sc.PromRW.MaxTermsPerRule
 		}
 		return promrw.New(opts), nil
 	default:

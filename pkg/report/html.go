@@ -13,6 +13,7 @@ import (
 type htmlReportData struct {
 	Name                string
 	Target              string
+	ActionMode          string
 	WindowLabel         string
 	GeneratedAt         string
 	Confidence          string
@@ -32,6 +33,7 @@ type htmlReportData struct {
 	DroppablePercent    string
 	DroppableWidth      string
 	ProtectedFamilies   string
+	StaleFamilies       string
 	ActiveTranche       int
 	TotalTranches       int
 	SynthesizedFamilies string
@@ -40,6 +42,8 @@ type htmlReportData struct {
 	MaxDropPerTranche   string
 	ActiveDropWatch     string
 	WildcardSummary     string
+	StaticOnlyMode      bool
+	StaticOnlyAckText   string
 	BlockReasons        []string
 	Warnings            []string
 	Regrets             []htmlRegretRow
@@ -232,8 +236,20 @@ var htmlReportTmpl = template.Must(template.New("trimtab-report").Parse(`<!DOCTY
       <div class="badges">
         <span class="badge {{.ConfidenceClass}}">{{.Confidence}} Confidence</span>
         <span class="badge {{.StatusClass}}">{{.StatusLabel}}</span>
+        {{if .StaticOnlyMode}}<span class="badge badge-warn">STATIC-ONLY</span>{{end}}
+        {{if eq .ActionMode "quarantine"}}<span class="badge badge-info">QUARANTINE</span>{{end}}
       </div>
     </div>
+
+    {{if .StaticOnlyMode}}
+    <div class="banner banner-warn">
+      <h3>NO RUNTIME QUERY LOG &mdash; STATIC-ONLY OPT-IN ({{.Confidence}} Confidence)</h3>
+      <ul>
+        <li>Ad-hoc scripts/external consumers and automated Regret Detection are <strong>NOT active</strong>.</li>
+        <li>Tranches are hard-capped at &le; {{.MaxDropPerTranche}}% and require explicit human approval.{{if .StaticOnlyAckText}} Acknowledged unused categories: <code>{{.StaticOnlyAckText}}</code>.{{end}}</li>
+      </ul>
+    </div>
+    {{end}}
 
     {{if .Regrets}}
     <div class="banner banner-bad">
@@ -301,7 +317,7 @@ var htmlReportTmpl = template.Must(template.New("trimtab-report").Parse(`<!DOCTY
       <div class="card">
         <div class="card-label">Protected (Safe)</div>
         <div class="card-value">{{.ProtectedFamilies}}</div>
-        <div class="card-sub">Wildcards: {{.WildcardSummary}}</div>
+        <div class="card-sub">Wildcards: {{.WildcardSummary}}{{if .StaleFamilies}} &middot; Stale (0-series): {{.StaleFamilies}}{{end}}</div>
       </div>
       <div class="card">
         <div class="card-label">Regret Watch</div>
@@ -525,9 +541,15 @@ func renderHTML(rep *metrics.AuditReport) (string, error) {
 		dropsHeading = fmt.Sprintf("Tranche %d Drops [%s]", rep.Summary.ActiveTranche, rep.Safety.ActiveTrancheStatus)
 	}
 
+	staleStr := ""
+	if rep.Summary.StaleFamilies > 0 {
+		staleStr = formatInt(rep.Summary.StaleFamilies)
+	}
+
 	data := htmlReportData{
 		Name:                rep.Name,
 		Target:              rep.Target,
+		ActionMode:          strings.ToLower(strings.TrimSpace(rep.ActionMode)),
 		WindowLabel:         formatWindowLabel(rep.WindowDays),
 		GeneratedAt:         genAt,
 		Confidence:          string(rep.Summary.Confidence),
@@ -547,6 +569,7 @@ func renderHTML(rep *metrics.AuditReport) (string, error) {
 		DroppablePercent:    fmt.Sprintf("%.1f", rep.Summary.DroppablePercent),
 		DroppableWidth:      fmt.Sprintf("%.1f", width),
 		ProtectedFamilies:   formatInt(rep.Summary.ProtectedFamilies),
+		StaleFamilies:       staleStr,
 		ActiveTranche:       rep.Summary.ActiveTranche,
 		TotalTranches:       totalTranches,
 		SynthesizedFamilies: formatInt(rep.Summary.SynthesizedFamilies),
@@ -555,6 +578,8 @@ func renderHTML(rep *metrics.AuditReport) (string, error) {
 		MaxDropPerTranche:   fmt.Sprintf("%.1f", rep.Summary.MaxDropPercentPerTranche),
 		ActiveDropWatch:     formatInt(rep.Summary.ActiveDropWatchCount),
 		WildcardSummary:     formatWildcardSummary(rep.WildcardSources),
+		StaticOnlyMode:      rep.Safety.StaticOnlyMode,
+		StaticOnlyAckText:   strings.Join(rep.Safety.StaticOnlyAcknowledgedUnused, ", "),
 		BlockReasons:        rep.Safety.BlockReasons,
 		Warnings:            rep.Safety.Warnings,
 		UnresolvedRegrets:   rep.Safety.UnresolvedRegrets,

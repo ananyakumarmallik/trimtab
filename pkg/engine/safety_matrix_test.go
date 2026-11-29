@@ -2,7 +2,11 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2069,6 +2073,450 @@ func TestE2ERegressionFindings(t *testing.T) {
 		}
 		if !ledger.IsPinnedNeverDrop("victim_m") {
 			t.Fatal("victim_m must remain pinned to neverDrop")
+		}
+	})
+}
+
+func TestSafetyMatrix_P24_IncrementalCursorsAndStaleRemnants(t *testing.T) {
+	t.Run("incremental cursor preserves 30d coverage, prevents false drift, trips outage, and detects regret across overlap without double-firing", func(t *testing.T) {
+		day30 := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+		old := day30.Add(-45 * 24 * time.Hour)
+
+		cfg := config.DefaultConfig()
+		cfg.Inventory.FixturePath = "fixture.json"
+		cfg.Policy.SoakWindow = config.Duration(time.Hour)
+
+		inv := &prometheus.InventorySnapshot{
+			MetricNames: []string{"live_core", "rotated_live_m", "dead_m", "victim_m", "stale_remnant_a", "stale_remnant_b"},
+			SeriesCounts: map[string]int{
+				"live_core":       9000,
+				"rotated_live_m":  500,
+				"dead_m":          300,
+				"victim_m":        200,
+				"stale_remnant_a": 0,
+				"stale_remnant_b": 0,
+			},
+			FirstSeenHints: map[string]time.Time{
+				"live_core": old, "rotated_live_m": old, "dead_m": old, "victim_m": old,
+				"stale_remnant_a": old, "stale_remnant_b": old,
+			},
+		}
+
+		// Seed 30 days of logs at 4 entries/day (~1/6h), plus rotated_live_m queried only on Day 10.
+		var lokiLogs [][2]string
+		for d := 29; d >= 0; d-- {
+			dayBase := day30.Add(-time.Duration(d) * 24 * time.Hour)
+			for _, h := range []int{-18, -12, -6, 0} {
+				ts := dayBase.Add(time.Duration(h) * time.Hour)
+				if ts.After(day30) {
+					continue
+				}
+				q := `level=info caller=grafana param_query="live_core"`
+				if d == 20 && h == 0 {
+					q = `level=info caller=grafana param_query="rotated_live_m"`
+				}
+				lokiLogs = append(lokiLogs, [2]string{strconv.FormatInt(ts.UnixNano(), 10), q})
+			}
+		}
+
+		var lastQueryStart time.Time
+		returnEmpty := false
+		lokiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			startNs, _ := strconv.ParseInt(r.URL.Query().Get("start"), 10, 64)
+			endNs, _ := strconv.ParseInt(r.URL.Query().Get("end"), 10, 64)
+			lastQueryStart = time.Unix(0, startNs).UTC()
+
+			var vals [][2]string
+			if !returnEmpty {
+				for _, item := range lokiLogs {
+					ns, _ := strconv.ParseInt(item[0], 10, 64)
+					if ns >= startNs && ns <= endNs {
+						vals = append(vals, item)
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"resultType": "streams",
+					"result":     []any{map[string]any{"stream": map[string]string{"job": "mimir"}, "values": vals}},
+				},
+			})
+		}))
+		defer lokiSrv.Close()
+
+		src := config.QueryLogSourceConfig{
+			CursorOverlap: config.Duration(15 * time.Minute),
+			Loki: &config.LokiQueryLogConfig{
+				URL:       lokiSrv.URL,
+				Query:     `{job="mimir"}`,
+				Window:    config.Duration(30 * 24 * time.Hour),
+				ChunkSize: config.Duration(40 * 24 * time.Hour),
+			},
+		}
+		cfg.Usage.QueryLogs = []config.QueryLogSourceConfig{src}
+
+		ledger := state.NewLedger()
+
+		// Run 1: Cold scan at day30; activates Tranche 1 (dead_m + victim_m) while stale_remnant_* are surfaced in StaleFamilies and never enter tranches.
+		ql1, err := querylog.ReadSourcesWithOptions(context.Background(), querylog.ReadOptions{
+			Sources: cfg.Usage.QueryLogs, Window: cfg.Policy.MinObservationWindow.Duration(), Now: day30, Cursors: ledger.QueryLogCursors,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep1, err := Analyze(context.Background(), AnalyzeInput{
+			Config: cfg, Ledger: ledger, Inventory: inv, QueryLog: ql1,
+			Capabilities: alloyCaps(), Now: day30, ActivateNextTranche: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep1.Safety.ReportOnly || rep1.Safety.BaselineDriftDetected {
+			t.Fatalf("expected cold scan eligible, got safety=%+v", rep1.Safety)
+		}
+		if rep1.Summary.StaleFamilies != 2 || !slices.Equal(rep1.StaleFamilies, []string{"stale_remnant_a", "stale_remnant_b"}) {
+			t.Fatalf("expected 2 StaleFamilies [stale_remnant_a stale_remnant_b], got summary=%d list=%v", rep1.Summary.StaleFamilies, rep1.StaleFamilies)
+		}
+		for _, tr := range rep1.Tranches {
+			for _, it := range tr.Items {
+				if strings.HasPrefix(it.FamilyName, "stale_remnant_") {
+					t.Fatalf("0-series stale remnant %s must never enter drop tranches", it.FamilyName)
+				}
+			}
+		}
+		if len(rep1.ActiveDrops) != 2 {
+			t.Fatalf("expected 2 active drops (dead_m, victim_m), got %+v", rep1.ActiveDrops)
+		}
+
+		// Confirm tranche 1 by removing dead_m & victim_m from current inventory while stale_remnant_* stay 0-series.
+		invAfterDrop := &prometheus.InventorySnapshot{
+			MetricNames: []string{"live_core", "rotated_live_m", "stale_remnant_a", "stale_remnant_b"},
+			SeriesCounts: map[string]int{
+				"live_core": 9000, "rotated_live_m": 500, "stale_remnant_a": 0, "stale_remnant_b": 0,
+			},
+			FirstSeenHints: inv.FirstSeenHints,
+		}
+
+		// Run 2 (6h later): add steady delta query + late-arriving regret hit on victim_m inside overlap boundary.
+		run2Now := day30.Add(6 * time.Hour)
+		lokiLogs = append(lokiLogs,
+			[2]string{strconv.FormatInt(day30.Add(1*time.Minute).UnixNano(), 10), `level=info caller=grafana param_query="victim_m"`},
+			[2]string{strconv.FormatInt(run2Now.UnixNano(), 10), `level=info caller=grafana param_query="live_core"`},
+		)
+		ql2, err := querylog.ReadSourcesWithOptions(context.Background(), querylog.ReadOptions{
+			Sources: cfg.Usage.QueryLogs, Window: cfg.Policy.MinObservationWindow.Duration(), Now: run2Now, Cursors: ledger.QueryLogCursors,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !lastQueryStart.Equal(day30.Add(-15 * time.Minute)) {
+			t.Fatalf("expected incremental start = day30-15m, got %v", lastQueryStart)
+		}
+		rep2, err := Analyze(context.Background(), AnalyzeInput{
+			Config: cfg, Ledger: ledger, Inventory: invAfterDrop, QueryLog: ql2,
+			Capabilities: alloyCaps(), Now: run2Now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep2.Safety.ReportOnly || rep2.Safety.QueryLogCoveredDays != 30 {
+			t.Fatalf("incremental run must preserve 30d coverage, got reportOnly=%v covered=%v", rep2.Safety.ReportOnly, rep2.Safety.QueryLogCoveredDays)
+		}
+		if rep2.Safety.BaselineDriftDetected {
+			t.Fatalf("steady incremental delta must not false-trip baseline drift: %v", rep2.Safety.BaselineDriftDetails)
+		}
+		if len(rep2.Regrets) != 1 || rep2.Regrets[0].FamilyName != "victim_m" {
+			t.Fatalf("expected regret event for victim_m across cursor boundary, got %+v", rep2.Regrets)
+		}
+		if _, active := ledger.ActiveDrops["victim_m"]; active || !ledger.IsPinnedNeverDrop("victim_m") {
+			t.Fatal("victim_m must be removed from ActiveDrops and pinned to neverDrop")
+		}
+		if _, protected := rep2.ProtectedReasons["rotated_live_m"]; !protected {
+			t.Fatal("rotated_live_m from Day 10 must remain protected via ledger LastQueriedAt during incremental scan")
+		}
+
+		// Run 3 (15m later): overlap window re-reads the victim_m query at day30+1m; MUST NOT double-fire regret!
+		run3Now := run2Now.Add(15 * time.Minute)
+		lokiLogs = append(lokiLogs, [2]string{strconv.FormatInt(run3Now.UnixNano(), 10), `level=info caller=grafana param_query="live_core"`})
+		// Rewind cursor slightly to guarantee the day30+1m regret query is inside the overlap window.
+		for _, cur := range ledger.QueryLogCursors {
+			cur.LastScannedAt = day30.Add(10 * time.Minute)
+		}
+		ql3, err := querylog.ReadSourcesWithOptions(context.Background(), querylog.ReadOptions{
+			Sources: cfg.Usage.QueryLogs, Window: cfg.Policy.MinObservationWindow.Duration(), Now: run3Now, Cursors: ledger.QueryLogCursors,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep3, err := Analyze(context.Background(), AnalyzeInput{
+			Config: cfg, Ledger: ledger, Inventory: invAfterDrop, QueryLog: ql3,
+			Capabilities: alloyCaps(), Now: run3Now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rep3.Regrets) != 0 {
+			t.Fatalf("overlap re-read of already-reverted victim_m must not double-fire regret, got %+v", rep3.Regrets)
+		}
+
+		// Run 4: Config change resets cursor to full 30d window
+		changedCfg := *cfg
+		changedLoki := *src.Loki
+		changedLoki.Query = `{job="mimir-v2"}`
+		changedCfg.Usage.QueryLogs = []config.QueryLogSourceConfig{{CursorOverlap: src.CursorOverlap, Loki: &changedLoki}}
+		if _, err := querylog.ReadSourcesWithOptions(context.Background(), querylog.ReadOptions{
+			Sources: changedCfg.Usage.QueryLogs, Window: cfg.Policy.MinObservationWindow.Duration(), Now: run3Now, Cursors: ledger.QueryLogCursors,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !lastQueryStart.Equal(run3Now.Add(-30 * 24 * time.Hour)) {
+			t.Fatalf("expected config change to reset cursor to full 30d start, got %v", lastQueryStart)
+		}
+
+		// Run 5: --full-rescan bypasses cursor
+		if _, err := querylog.ReadSourcesWithOptions(context.Background(), querylog.ReadOptions{
+			Sources: cfg.Usage.QueryLogs, Window: cfg.Policy.MinObservationWindow.Duration(), Now: run3Now, Cursors: ledger.QueryLogCursors, FullRescan: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !lastQueryStart.Equal(run3Now.Add(-30 * 24 * time.Hour)) {
+			t.Fatalf("expected FullRescan to query full 30d start, got %v", lastQueryStart)
+		}
+
+		// Run 6: Outage (delta returns 0 entries) MUST still trip -100% baseline drift!
+		returnEmpty = true
+		run6Now := run3Now.Add(6 * time.Hour)
+		qlOutage, err := querylog.ReadSourcesWithOptions(context.Background(), querylog.ReadOptions{
+			Sources: cfg.Usage.QueryLogs, Window: cfg.Policy.MinObservationWindow.Duration(), Now: run6Now, Cursors: ledger.QueryLogCursors,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		repOutage, err := Analyze(context.Background(), AnalyzeInput{
+			Config: cfg, Ledger: ledger, Inventory: invAfterDrop, QueryLog: qlOutage,
+			Capabilities: alloyCaps(), Now: run6Now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !repOutage.Safety.BaselineDriftDetected || !repOutage.Safety.Blocked {
+			t.Fatalf("expected 0-entry incremental outage to trip baseline drift guard, got %+v", repOutage.Safety)
+		}
+	})
+}
+
+func TestSafetyMatrix_P26b_StaticOnlyOptInAndGuardrails(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-45 * 24 * time.Hour)
+	young := now.Add(-2 * 24 * time.Hour)
+
+	makeStaticCfg := func(allowStaticOnly bool, ackUnused []string) *config.Config {
+		cfg := config.DefaultConfig()
+		cfg.Inventory.FixturePath = "fixture.json"
+		cfg.Usage = config.UsageConfig{
+			Grafana:      &config.GrafanaConfig{URL: "http://grafana.local"},
+			PromRules:    []string{"/etc/rules/*.yaml"},
+			K8sConsumers: &config.K8sConsumersConfig{Globs: []string{"/etc/k8s/*.yaml"}},
+			Alertmanager: &config.AlertmanagerConfig{ConfigPaths: []string{"/etc/am/alertmanager.yaml"}},
+			SLO:          &config.SLOConfig{Globs: []string{"/etc/slo/*.yaml"}},
+		}
+		cfg.Policy.MinObservationWindow = config.Duration(30 * 24 * time.Hour)
+		cfg.Policy.SoakWindow = config.Duration(7 * 24 * time.Hour)
+		cfg.Policy.MaxDropPercentPerTranche = 20.0 // must still be clamped to <= 5.0% in static-only mode
+		cfg.Policy.AllowStaticOnlyDrops = allowStaticOnly
+		cfg.Policy.StaticOnlyAcknowledgeUnused = ackUnused
+		cfg.Policy.StaticOnlyMaxDropPercentPerTranche = 5.0
+		cfg.Policy.NeverDrop = []string{"up", "neverdrop_.*"}
+		cfg.Synthesizer.Target = "alloy"
+		cfg.Synthesizer.ActionMode = "quarantine"
+		return cfg
+	}
+
+	makeStaticInputs := func(cfg *config.Config) AnalyzeInput {
+		// Total active series = 100:
+		// - used_dash_m: 30 series (used by Grafana)
+		// - neverdrop_m: 10 series (neverDrop)
+		// - young_m: 10 series (first seen 2d ago < 30d window)
+		// - small_unused_m: 4 series (4% <= 5% cap -> eligible)
+		// - big_unused_m: 7 series (7% > 5% cap -> excluded by 5% tranche cap)
+		// - baseline_m: 39 series (used by SLO)
+		inv := &prometheus.InventorySnapshot{
+			MetricNames: []string{"used_dash_m", "neverdrop_m", "young_m", "small_unused_m", "big_unused_m", "baseline_m"},
+			SeriesCounts: map[string]int{
+				"used_dash_m":    30,
+				"neverdrop_m":    10,
+				"young_m":        10,
+				"small_unused_m": 4,
+				"big_unused_m":   7,
+				"baseline_m":     39,
+			},
+			FirstSeenHints: map[string]time.Time{
+				"used_dash_m":    old,
+				"neverdrop_m":    old,
+				"young_m":        young,
+				"small_unused_m": old,
+				"big_unused_m":   old,
+				"baseline_m":     old,
+			},
+		}
+		return AnalyzeInput{
+			Config:    cfg,
+			Ledger:    state.NewLedger(),
+			Inventory: inv,
+			QueryLog:  &querylog.Result{Configured: false},
+			Grafana: &grafana.ScanResult{
+				DashboardCount: 5,
+				Refs:           []metrics.UsageRef{{MetricName: "used_dash_m", Origin: metrics.OriginGrafanaDashboard, SourceID: "grafana:1", SourceName: "Core"}},
+			},
+			PromRules:    &promrules.ScanResult{FilesScanned: 2, TotalRuleCount: 3},
+			K8sConsumers: &k8sconsumers.ScanResult{FilesScanned: 1},
+			Alertmanager: &alertmanager.ScanResult{FilesScanned: 1, MatcherCount: 2},
+			SLO: &slo.ScanResult{
+				FilesScanned: 1,
+				SLOCount:     1,
+				Refs:         []metrics.UsageRef{{MetricName: "baseline_m", Origin: metrics.OriginSLO, SourceID: "slo:1", SourceName: "SLO"}},
+			},
+			Capabilities: alloyCaps(),
+			Now:          now,
+		}
+	}
+
+	t.Run("default allowStaticOnlyDrops false stays strict ReportOnly", func(t *testing.T) {
+		in := makeStaticInputs(makeStaticCfg(false, nil))
+		in.ActivateNextTranche = true
+		rep, err := Analyze(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Safety.ReportOnly {
+			t.Fatalf("expected strict default ReportOnly when query log is unconfigured, got %+v", rep.Safety)
+		}
+		if len(rep.ActiveDrops) != 0 {
+			t.Fatalf("expected 0 active drops with default allowStaticOnlyDrops=false, got %+v", rep.ActiveDrops)
+		}
+		if rep.Safety.StaticOnlyMode {
+			t.Fatalf("expected StaticOnlyMode=false when allowStaticOnlyDrops=false")
+		}
+	})
+
+	t.Run("incomplete categories hard fetch error or baseline drift fail closed", func(t *testing.T) {
+		// Missing SLO category without acknowledgement
+		cfgMissingSLO := makeStaticCfg(true, nil)
+		cfgMissingSLO.Usage.SLO = nil
+		inMissing := makeStaticInputs(cfgMissingSLO)
+		inMissing.SLO = nil
+		inMissing.ActivateNextTranche = true
+		repMissing, err := Analyze(context.Background(), inMissing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !repMissing.Safety.ReportOnly || len(repMissing.ActiveDrops) != 0 {
+			t.Fatalf("expected missing static category to fail closed, got %+v active=%+v", repMissing.Safety, repMissing.ActiveDrops)
+		}
+		if !slices.Contains(repMissing.Safety.StaticOnlyMissingCategories, "slo") {
+			t.Fatalf("expected StaticOnlyMissingCategories to include slo, got %+v", repMissing.Safety.StaticOnlyMissingCategories)
+		}
+
+		// HardFetchErrors must fail closed even when all 5 categories are configured
+		inErr := makeStaticInputs(makeStaticCfg(true, nil))
+		inErr.HardFetchErrors = []string{"grafana timeout"}
+		inErr.ActivateNextTranche = true
+		repErr, err := Analyze(context.Background(), inErr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !repErr.Safety.Blocked || len(repErr.ActiveDrops) != 0 {
+			t.Fatalf("expected HardFetchErrors to fail closed in static-only mode, got %+v", repErr.Safety)
+		}
+
+		// Static baseline drift (dashboards suddenly drop from 10 to 0) must fail closed
+		inDrift := makeStaticInputs(makeStaticCfg(true, nil))
+		inDrift.Ledger.BaselineCounts.Dashboards = state.IntPtr(10)
+		inDrift.Grafana.DashboardCount = 0
+		inDrift.Grafana.Refs = nil
+		inDrift.ActivateNextTranche = true
+		repDrift, err := Analyze(context.Background(), inDrift)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !repDrift.Safety.BaselineDriftDetected || !repDrift.Safety.Blocked || len(repDrift.ActiveDrops) != 0 {
+			t.Fatalf("expected static baseline drift to fail closed, got %+v", repDrift.Safety)
+		}
+	})
+
+	t.Run("all 5 categories enabled enforces human activation MEDIUM warning and 5 percent cap", func(t *testing.T) {
+		in := makeStaticInputs(makeStaticCfg(true, nil))
+		// First: Analyze (report-only, ActivateNextTranche=false)
+		repPreview, err := Analyze(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repPreview.Safety.Blocked || repPreview.Safety.ReportOnly || !repPreview.Safety.StaticOnlyMode {
+			t.Fatalf("expected StaticOnlyMode=true and unblocked gate, got %+v", repPreview.Safety)
+		}
+		if repPreview.Summary.Confidence != metrics.ConfidenceMedium {
+			t.Fatalf("expected MEDIUM confidence in static-only mode, got %q", repPreview.Summary.Confidence)
+		}
+		if repPreview.ActionMode != "quarantine" {
+			t.Fatalf("expected ActionMode=quarantine, got %q", repPreview.ActionMode)
+		}
+		if len(repPreview.ActiveDrops) != 0 {
+			t.Fatalf("expected 0 active drops before human --activate, got %+v", repPreview.ActiveDrops)
+		}
+		if !slices.ContainsFunc(repPreview.Safety.Warnings, func(w string) bool {
+			return strings.Contains(w, "NO RUNTIME QUERY LOG") && strings.Contains(w, "STATIC-ONLY OPT-IN")
+		}) {
+			t.Fatalf("expected prominent NO RUNTIME QUERY LOG / STATIC-ONLY OPT-IN warning banner, got %+v", repPreview.Safety.Warnings)
+		}
+
+		// Second: Human approves tranche via ActivateNextTranche=true
+		in.ActivateNextTranche = true
+		repAct, err := Analyze(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repAct.Summary.MaxDropPercentPerTranche != 5.0 {
+			t.Fatalf("expected MaxDropPercentPerTranche clamped to 5.0, got %.2f", repAct.Summary.MaxDropPercentPerTranche)
+		}
+		if len(repAct.ActiveDrops) != 1 || repAct.ActiveDrops[0].FamilyName != "small_unused_m" {
+			t.Fatalf("expected only small_unused_m (4%% <= 5%% cap) activated, got %+v", repAct.ActiveDrops)
+		}
+		for _, a := range repAct.ActiveDrops {
+			if a.FamilyName == "big_unused_m" || a.FamilyName == "used_dash_m" || a.FamilyName == "neverdrop_m" || a.FamilyName == "young_m" {
+				t.Fatalf("unexpected drop activated: %+v", a)
+			}
+		}
+		if !slices.ContainsFunc(repAct.OversizedFamilies, func(r metrics.Recommendation) bool {
+			return r.FamilyName == "big_unused_m"
+		}) {
+			t.Fatalf("expected big_unused_m (7%% > 5%% cap) in OversizedFamilies, got %+v", repAct.OversizedFamilies)
+		}
+	})
+
+	t.Run("explicit staticOnlyAcknowledgeUnused satisfies missing unused categories", func(t *testing.T) {
+		cfg := makeStaticCfg(true, []string{"k8s_consumers", "alertmanager", "slo"})
+		cfg.Usage.K8sConsumers = nil
+		cfg.Usage.Alertmanager = nil
+		cfg.Usage.SLO = nil
+		in := makeStaticInputs(cfg)
+		in.K8sConsumers = nil
+		in.Alertmanager = nil
+		in.SLO = nil
+		in.ActivateNextTranche = true
+
+		rep, err := Analyze(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Safety.Blocked || rep.Safety.ReportOnly || !rep.Safety.StaticOnlyMode {
+			t.Fatalf("expected acknowledged unused categories to pass gate, got %+v", rep.Safety)
+		}
+		if len(rep.Safety.StaticOnlyAcknowledgedUnused) != 3 {
+			t.Fatalf("expected 3 acknowledged unused categories, got %+v", rep.Safety.StaticOnlyAcknowledgedUnused)
+		}
+		if len(rep.ActiveDrops) != 1 || rep.ActiveDrops[0].FamilyName != "small_unused_m" {
+			t.Fatalf("expected small_unused_m activated with acked unused categories, got %+v", rep.ActiveDrops)
 		}
 	})
 }

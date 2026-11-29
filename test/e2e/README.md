@@ -71,6 +71,8 @@ Or drive each stage individually:
 | `make e2e-dev` (`./test/e2e/e2e.sh dev`) | Stand up LGTM + build/deploy `trimtab:dev` container + `trimtab-control-plane` Grafana dashboard + local HTML report (`artifacts/dev/report.html`) without running the 40m suite | ~4–6 min |
 | `make e2e-dev-reload` (`./test/e2e/e2e.sh dev-reload`) | Rebuild & load only `trimtab:dev`, upgrade chart, and refresh `artifacts/dev/report.html` + `trimtab.prom` | ~15–30 sec |
 | `make e2e-test` (`./test/e2e/e2e.sh test`) | Run scenarios `S0`–`S14` sequentially and write `artifacts/<timestamp>/summary.md` | ~38–42 min (20m window + 5m staleness + 5m soak) |
+| `make e2e-promrw` (`./test/e2e/e2e.sh verify-promrw`) | Live-verify standalone Prometheus `write_relabel_configs` drop overlay against Kind Mimir (`e2e-promrw` tenant) | ~6–8 min |
+| `make e2e-otel` (`./test/e2e/e2e.sh verify-otel`) | Live-verify OTel Collector `filter/trimtab` `--config` overlay against Kind Mimir (`e2e-otel` tenant) | ~6–8 min |
 | `make e2e-scenario S=S7` | Run one scenario in isolation (assumes cluster is seeded) | ~10 sec – 11 min depending on scenario |
 | `./test/e2e/e2e.sh reset` | Wipe `.trimtab-state.json` & `trimtab.alloy` on PVC, restore pass-through & fresh stores, re-seed | ~1–2 min |
 | `make e2e-artifacts` | Print path of the latest `test/e2e/artifacts/<UTC-timestamp>` run | instant |

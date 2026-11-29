@@ -1,7 +1,7 @@
 BINARY := bin/trimtab
 DEMO_NOW := 2026-11-21T12:00:00Z
 
-.PHONY: build test lint verify helm-lint demo demo-otel demo-promrw demo-markdown demo-html clean kind-up kind-down kind-smoke tilt-up e2e-up e2e-build e2e-deploy e2e-seed e2e-dev e2e-dev-reload e2e-test e2e-scenario e2e-artifacts e2e-down e2e-all
+.PHONY: build test lint verify helm-lint demo demo-otel demo-promrw demo-markdown demo-html clean kind-up kind-down kind-smoke tilt-up e2e-up e2e-build e2e-deploy e2e-seed e2e-dev e2e-dev-reload e2e-test e2e-promrw e2e-otel e2e-scenario e2e-artifacts e2e-down e2e-all
 
 build:
 	go build -o $(BINARY) ./cmd/trimtab
@@ -77,6 +77,12 @@ e2e-dev-reload:
 
 e2e-test:
 	./test/e2e/e2e.sh test
+
+e2e-promrw:
+	./test/e2e/e2e.sh verify-promrw
+
+e2e-otel:
+	./test/e2e/e2e.sh verify-otel
 
 e2e-scenario:
 	@test -n "$(S)" || (echo "Usage: make e2e-scenario S=S0" >&2; exit 2)

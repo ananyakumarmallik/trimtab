@@ -30,9 +30,10 @@
 | **Phase 2** | **P2.1d** | Lean Helm Chart (`charts/trimtab/`) & Non-Prod Quickstart | `charts/trimtab/`, `.github/workflows/`, `README.md` | `[x]` Completed |
 | **Phase 2** | **P2.2** | Critical Infrastructure & Ruler Usage Sources | `pkg/usage/ruler/`, `pkg/usage/k8sconsumers/` | `[x]` Completed |
 | **Phase 2** | **P2.3** | Observability Ecosystem Static Consumers | `pkg/usage/alertmanager/`, `pkg/usage/perses/`, `pkg/usage/slo/` | `[x]` Completed |
-| **Phase 2** | **P2.4** | Live-Scale Hardening, Incremental Ingestion & HTML Report | `pkg/state/`, `pkg/usage/querylog/`, `pkg/inventory/prometheus/`, `pkg/report/`, `charts/trimtab/`, `test/e2e/` | `[ ]` Next |
-| **Phase 2** | **P2.5** | GitOps PR Actuator, Operational Alerting & Grafana Dashboard | `pkg/actuator/`, `pkg/actuator/gitops/`, `pkg/notify/`, `deploy/dashboards/` | `[ ]` Planned |
+| **Phase 2** | **P2.4** | Live-Scale Hardening, Incremental Ingestion & HTML Report | `pkg/state/`, `pkg/usage/querylog/`, `pkg/inventory/prometheus/`, `pkg/report/`, `charts/trimtab/`, `test/e2e/` | `[x]` Completed |
+| **Phase 2** | **P2.5** | GitOps PR Actuator, Operational Alerting & Grafana Dashboard | `pkg/actuator/`, `pkg/actuator/gitops/`, `pkg/notify/`, `deploy/dashboards/` | `[ ]` Next |
 | **Phase 2** | **P2.6** | Query-Log Genericity & Lightweight In-Cluster K8s Discovery | `pkg/usage/querylog/`, `pkg/usage/k8sconsumers/` | `[ ]` Planned |
+| **Phase 2** | **P2.6b** | Pure-SaaS Opt-In Static-Only Mode & Shadow/Quarantine Workflow | `pkg/config/`, `pkg/engine/`, `pkg/report/`, `pkg/synthesizer/`, `cmd/trimtab/`, `charts/trimtab/` | `[x]` Completed |
 | **Phase 2** | **P2.7** | Per-Team Attribution & FinOps Exporter | `pkg/attribution/`, `pkg/exporter/`, `deploy/dashboards/` | `[ ]` Planned |
 | **Phase 2** | **P2.8** | Multi-Cluster & Per-Selector Drop Scoping | `pkg/scope/`, `pkg/state/`, `pkg/engine/` | `[ ]` Planned |
 | **Phase 2** | **P2.9** | Kubernetes Operator & CRDs *(Deferred / Opt-In)* | `api/v1alpha1/`, `internal/controller/`, `cmd/trimtab-operator/` | `[ ]` Deferred |
@@ -47,6 +48,7 @@
 > 2. **Close the Core Closed-Loop Promise Next (`P2.5`):** Ship GitOps PRs (especially `[URGENT]` Regret Revert PRs) + lightweight webhook/metric alerting ahead of Team FinOps dashboards and CRDs.
 > 3. **Broaden Query-Log & In-Cluster Genericity (`P2.6`):** Add live `prom-analytics-proxy`, Thanos/VictoriaMetrics query logs, non-Loki log stores (Elasticsearch/OpenSearch, ClickHouse/VictoriaLogs), and read-only in-cluster K8s discovery without requiring an Operator.
 > 4. **Keep Adoption Friction Low (`P2.9` & Phase 3):** Defer the full CRD Operator (`P2.9`) until users explicitly request CRD-driven workflows (the zero-CRD Helm CronJob + GitOps PRs is a major adoption advantage), and keep Phase 3 Logs/Traces (`P3.3`–`P3.4`) parked until Metrics has proven production adoption at scale.
+> 5. **Strict Human-in-the-Loop Default & Pure-SaaS Path (`P2.6b`):** Default behavior is **always Report-Only and human-in-the-loop**—Trimtab never autonomously drops metrics or activates/applies drop rules itself, always reporting findings and letting the user explicitly choose the action. On top of `P2.5` + `P2.6`, `P2.6b` adds a high-friction opt-in static-only drop mode (`policy.allowStaticOnlyDrops: true`, `false` by default) with elevated guardrails (`<=5%` tranche cap, mandatory human GitOps PR approval, `MEDIUM` confidence/no-regret banner, and optional shadow/quarantine routing) so pure-SaaS users with zero query logs can safely leverage Trimtab.
 
 ### Dependency Graph
 
@@ -63,6 +65,7 @@ flowchart LR
     P24["P2.4: Live-Scale & Incremental Cursors\n(Query-log cursors, 0-series fix, Multi-E2E)"]
     P25["P2.5: GitOps PR Actuator & Alerting\n(GitHub / GitLab / Regret PRs / pkg/notify)"]
     P26["P2.6: Query-Log Genericity & In-Cluster K8s\n(Proxy API, ES/OS/CH/VL, Read-only K8s API)"]
+    P26b["P2.6b: Pure-SaaS Static-Only Mode & Quarantine\n(Elevated Guardrails, <=5% Tranche, Shadow Route)"]
     P27["P2.7: Team Attribution & Budgets\n(OpenCost-style /metrics)"]
     P28["P2.8: Multi-Cluster Scoping\n(Per-selector drops)"]
     P29["P2.9: K8s Operator & CRDs [Deferred]\n(trimtab.io/v1alpha1)"]
@@ -81,6 +84,8 @@ flowchart LR
     P23 --> P24
     P24 --> P25
     P24 --> P26
+    P25 --> P26b
+    P26 --> P26b
     P25 --> P27
     P26 --> P27
     P21 --> P28
@@ -103,9 +108,9 @@ All 11 Non-Negotiable Safety Invariants in [AGENT.md](../AGENT.md#L30-L49) MUST 
 
 | Invariant | Cross-Phase Guardrail |
 | :--- | :--- |
-| **#1 Mandatory Query Log & Cold-Start** | P2.1b replaces span-only coverage with a trailing-window per-day `CoveredDates` map (`[now - minObservationWindow, now]`) and honors ledger `LastQueriedAt` + `LastBucketQueriedAt` so usage evidence survives log rotation; P2.2/P2.3/P2.6 static scanners (including read-only in-cluster K8s discovery) NEVER authorize drops without runtime query logs covering `>= minObservationWindow`; P2.4 incremental query-log cursors (`last_scanned_at` with safety overlap) preserve full `CoveredDates` and `LastQueriedAt` accuracy while P2.6 query-log adapters share the same mandatory gating. |
+| **#1 Mandatory Query Log & Cold-Start** | P2.1b replaces span-only coverage with a trailing-window per-day `CoveredDates` map (`[now - minObservationWindow, now]`) and honors ledger `LastQueriedAt` + `LastBucketQueriedAt` so usage evidence survives log rotation; P2.2/P2.3/P2.6 static scanners (including read-only in-cluster K8s discovery) NEVER authorize drops without runtime query logs covering `>= minObservationWindow` under the strict default (`policy.allowStaticOnlyDrops: false`). `P2.6b` adds an explicit, high-friction opt-in static-only mode for pure-SaaS users gated on comprehensive static discovery (Grafana/Perses + Ruler/PromRules + `P2.6` in-cluster K8s consumers + Alertmanager + SLOs), `<=5%` tranche cap, mandatory human GitOps PR approval, `MEDIUM` confidence banner, and optional shadow/quarantine routing; P2.4 incremental query-log cursors (`last_scanned_at` with safety overlap) preserve full `CoveredDates` and `LastQueriedAt` accuracy while P2.6 query-log adapters share the same mandatory gating. |
 | **#2 Query Log Origin Classification** | Recording rules returned by Mimir/Thanos Ruler APIs (P2.2) feed ONLY `ResolveRecordingRuleDAG`, never live sinks; P2.6 Thanos/VictoriaMetrics/proxy/non-Loki query-log parsers classify `rule-eval` vs `api-user` vs `excluded-explorer` uniformly. |
-| **#3 Tranched Rollout + Sanity Ceiling** | P2.1 obeys `ActiveDrops`; P2.1b makes `trimtab analyze` observation-only (never activates tranches), requires explicit `trimtab synth --activate`, and adds `pending_confirmation -> soaking` confirmation from current active series (`--confirm-tranche` + optional `soakStartMode: "immediate"`); P2.4 excludes `series == 0` historical remnants from consuming drop-tranche slots; P2.5 opens one PR per active tranche; P2.9 (if built) respects `soakWindow` and `approvedTranche`. |
+| **#3 Tranched Rollout + Sanity Ceiling** | Default behavior is always **Human-in-the-Loop / Report-Only**: Trimtab never autonomously activates or applies drop rules (neither in CronJob `analyze`, `P2.5` GitOps PRs which always require human review/merge, nor `P2.9` Operator). P2.1 obeys `ActiveDrops`; P2.1b makes `trimtab analyze` observation-only (never activates tranches), requires explicit `trimtab synth --activate`, and adds `pending_confirmation -> soaking` confirmation from current active series (`--confirm-tranche` + optional `soakStartMode: "immediate"`); P2.4 excludes `series == 0` historical remnants from consuming drop-tranche slots; P2.5 opens one PR per active tranche; `P2.6b` clamps static-only tranches to `<= 5%`; P2.9 (if built) enforces `approvalMode: manual` and respects `soakWindow` and `approvedTranche`. |
 | **#4 Baseline Drift Circuit Breaker** | P2.1b upgrades static baselines (`Dashboards`, `GrafanaAlerts`, `PromRules`, etc.) to High-Water Marks (`max(prev, curr)`, lowered only on `--accept-baseline-shift`) and evaluates query-log volume via daily entry rate with `queryLogBaselineDriftThresholdPercent` (default `50%`); P2.1c ensures `401`/`403` and missing `*Env`/`*File` secrets fail closed; P2.2/P2.3/P2.6 extend `state.BaselineCounts` and `engine.SourceCounts`. |
 | **#5 Observation Window != Head Block** | P2.4 keeps persistent `LastScannedAt` cursors alongside `first_seen_at` in the PVC-backed `StateLedger`; P2.9 (if built) stores `StateLedger` persistently in ConfigMap/PVC so Pod restarts do not reset `first_seen_at`. |
 | **#6 Default `neverDrop` & Wildcards** | P2.1b evaluates query-log wildcard detection per individual regex query expression (never unioning all queries by caller IP/Grafana); P2.1c auto-excludes `User-Agent: trimtab/` self-queries as `excluded-explorer`; wildcard detection & `excludeSources` apply uniformly to Perses (P2.3), K8s consumers (P2.2/P2.6), and all P2.6 query-log adapters. |
@@ -315,22 +320,21 @@ All 11 Non-Negotiable Safety Invariants in [AGENT.md](../AGENT.md#L30-L49) MUST 
 
 ---
 
-### P2.4 — Live-Scale Hardening & Incremental Query-Log Ingestion *(Next Build Target)*
+### P2.4 — Live-Scale Hardening, Incremental Query-Log Ingestion & HTML Report *(Completed)*
 
 - **Goal:** Make Trimtab genuinely viable on high-QPS, high-cardinality production clusters (100k–5M+ series, millions of daily query-log lines) and close operational rough edges uncovered in live Kind E2E testing (`test/e2e/FINDINGS.md`).
 - **Scope & Packages:**
-  1. **Incremental Query-Log Cursors (`pkg/state/ledger.go`, `pkg/usage/querylog/`):**
-     - Persist per-source high-water scan cursors (`LastScannedAt`, source fingerprint / LogQL query hash) in `.trimtab-state.json`.
-     - On subsequent runs, query only `[last_scanned_at - overlap, now]` (default overlap e.g. `15m`, configurable) instead of re-scanning the full `30d` window from Loki or rotated JSONL files every 6h CronJob execution.
-     - Rely on persisted `SeenFamilies[].LastQueriedAt` / `LastBucketQueriedAt` and `QueryLogCoverage.CoveredDates` for trailing-window memory; automatically reset the cursor when the source query/selector changes, and expose `--full-rescan` as a CLI escape hatch.
-  2. **Zero-Series Remnant Filtering & Live-Scale Inventory (`pkg/inventory/prometheus/`, `pkg/engine/`):**
-     - Exclude `series == 0` historical remnants (returned by `/api/v1/label/__name__/values?start=...&end=...` when absent from current TSDB / `count by (__name__)` counts, E2E `F7.5`) from entering active drop tranches; surface them separately as stale/inactive so they never consume tranche slots or skew confirmation checks.
-     - Add configurable concurrency/batching/rate-limiting for batched `count by (__name__)`, `/api/v1/labels`, and `without`-collapse queries at 5k+ family / 1M+ series scale.
-  3. **Helm / Kubernetes Day-2 Ergonomics (`charts/trimtab/`):**
-     - Address `WaitForFirstConsumer` PVC stalls on `helm upgrade --install --wait` (E2E `F6`) via chart documentation and optional lightweight bootstrap/init guidance.
-     - Document the clean one-shot Job workflow (`kubectl create job --from=cronjob/...`) for running `trimtab synth --activate`, `--confirm-tranche`, and `--resolve-regret` against the CronJob's `ReadWriteOnce` State Ledger PVC.
-  4. **Multi-Target Live E2E Matrix (`test/e2e/`):**
-     - Keep Kind LGTM (Mimir + Loki + Grafana + Alloy) as the primary live verification gate, and add lightweight live E2E profiles for **standalone Prometheus + `promrw`** and **OpenTelemetry Collector (`filter/trimtab`)** so all 3 synthesizers are verified against real collectors.
+  1. **Incremental Query-Log Cursors (`pkg/state/ledger.go`, `pkg/usage/querylog/`):** *(Completed)*
+     - Persist per-source high-water scan cursors (`QueryLogCursor` with `LastScannedAt`, source fingerprint, and `QueryLogFileCursor` file metadata) in `.trimtab-state.json`, plus >90d (`2*window`) `CoveredDates` pruning.
+     - On subsequent runs, query only `[last_scanned_at - overlap, now]` (`cursorOverlap`, default `15m`, clamped for sub-hour windows) and skip unchanged historical rotated/gzipped files instead of re-scanning the full `30d` window from Loki or JSONL directories every 6h CronJob execution.
+     - Rely on persisted `SeenFamilies[].LastQueriedAt` / `LastBucketQueriedAt` and `QueryLogCoverage.CoveredDates` for trailing-window memory; automatically reset the cursor when source config/fingerprint changes, and expose `--full-rescan` as a CLI escape hatch (plus `disableIncremental`).
+  2. **Zero-Series Remnant Filtering & Live-Scale Inventory (`pkg/inventory/prometheus/`, `pkg/engine/`, `pkg/report/`):** *(Completed)*
+     - Exclude `series == 0` historical remnants from drop tranches and `ProtectedFamilies`, surfacing them cleanly via `AuditReport.StaleFamilies`, `Summary.StaleFamilies`, table/markdown/HTML reports, and `trimtab_stale_families`.
+     - Add configurable concurrency (`inventory.queryConcurrency`, default `4`), batch size (`inventory.seriesCountBatchSize`, default `50`), and stdlib token-bucket rate limiting (`inventory.queryRateLimit`) across batched `count by (__name__)`, `/api/v1/labels`, and `without`-collapse queries (`EstimateCollapse`).
+  3. **Helm / Kubernetes Day-2 Ergonomics (`charts/trimtab/`):** *(Completed)*
+     - Document `WaitForFirstConsumer` bootstrap Job (`helm upgrade --install` without `--wait` + immediate `kubectl create job`) and add Day-2 one-shot Job commands (`--preview-next`, `--activate`, `--confirm-tranche`, `--resolve-regret`, `--full-rescan`) with CronJob suspend/resume guidance against the `ReadWriteOnce` State Ledger PVC.
+  4. **Multi-Target Live E2E Matrix (`test/e2e/`):** *(Completed)*
+     - Keep Kind LGTM (Mimir + Loki + Grafana + Alloy) as the primary live verification gate, and add lightweight live E2E profiles for **standalone Prometheus + `promrw`** (`make e2e-promrw` / `verify-promrw`) and **OpenTelemetry Collector (`filter/trimtab`)** (`make e2e-otel` / `verify-otel`), plus strict config/contract validation (`TestE2EMultiTargetProfilesValidate`).
   5. **Static HTML Report Visualization (`pkg/report/html.go`, `cmd/trimtab/`) *(Completed 2026-11-26)*:**
      - [x] Add `--format html` (`report.FormatHTML`) rendered via Go stdlib `html/template` with embedded CSS (zero external CDNs or JavaScript dependencies) so operators can open audit reports directly in a browser or publish them as CI artifacts.
      - [x] Include KPI summary cards (active vs. droppable vs. synthesized series, observation coverage progress, confidence), safety-gate & regret alert banners, tranche/projected-drop tables, dead recording-rule advisories (`or vector(0)` badge), wildcard sources, and `without`-collapse label savings.
@@ -346,7 +350,7 @@ All 11 Non-Negotiable Safety Invariants in [AGENT.md](../AGENT.md#L30-L49) MUST 
 
 ### P2.5 — GitOps PR Actuator & Operational Alerting
 
-- **Goal:** Automate safe, auditable GitOps pull/merge requests for tranched drops, dead recording-rule cleanup, and urgent Regret Reverts, plus lightweight operational notifications so CronJob operators do not have to babysit `kubectl logs` or exit code `3` (`DESIGN §2, §3.10, §5`).
+- **Goal:** Automate safe, auditable GitOps pull/merge requests for tranched drops, dead recording-rule cleanup, and urgent Regret Reverts, plus lightweight operational notifications so CronJob operators do not have to babysit `kubectl logs` or exit code `3` (`DESIGN §2, §3.10, §5`). **Human-in-the-Loop Default:** `trimtab analyze` and scheduled CronJobs remain strictly Report-Only; `trimtab actuate` only opens/updates PRs for human review and **never** auto-merges PRs or directly mutates live collectors—a human always decides whether to merge.
 - **Packages & Key Types:**
   - `pkg/actuator/actuator.go`: signal-agnostic interface (`DESIGN §5`):
     ```go
@@ -382,7 +386,7 @@ All 11 Non-Negotiable Safety Invariants in [AGENT.md](../AGENT.md#L30-L49) MUST 
   - **Lightweight Outbound Webhook Alerting (`pkg/notify/`):**
     - Optional read-only outbound webhook notifier (Slack-compatible and generic JSON payload, webhook URL via `*Env`/`*File` through `pkg/httpclient`) firing on actionable lifecycle events (`RegretDetected`, `BaselineDriftBlocked` / `HardFetchError`, `TrancheReady`, `TrancheConfirmedSoaking`).
 - **CLI Additions (`cmd/trimtab/main.go`):**
-  - `trimtab actuate --config trimtab.yaml [--dry-run]`: runs `Analyze` + `Synthesize` + `Actuator.Actuate` + optional `pkg/notify` dispatch.
+  - `trimtab actuate --config trimtab.yaml [--dry-run]`: runs `Analyze` + `Synthesize` + `Actuator.Actuate` + optional `pkg/notify` dispatch. (Never auto-merges PRs and never modifies live collectors directly; human review and merge are always required before any drop takes effect.)
 - **Verification & Exit Criteria:**
   - `httptest.NewServer` mock tests for GitHub, GitLab, and webhook notifier payloads (idempotent branch/commit/PR update, auth headers, secret redaction, non-2xx error handling).
   - YAML `yaml.Node` comment-preserving deletion tests (single rule deleted from multi-rule group without mangling sibling rules/comments; empty group safely handled).
@@ -405,6 +409,39 @@ All 11 Non-Negotiable Safety Invariants in [AGENT.md](../AGENT.md#L30-L49) MUST 
 - **Verification & Exit Criteria:**
   - `httptest.NewServer` tests for `prom-analytics-proxy` API, Thanos/VictoriaMetrics log fixtures, and Elasticsearch/OpenSearch + ClickHouse/VictoriaLogs pagination, incremental cursors, and secret redaction.
   - Fake Kubernetes API `httptest` tests for `inCluster` `ManifestSource` across namespaced and cluster-scoped resources, plus Safety Matrix verification that live K8s discovery still never authorizes drops without runtime query logs (Invariant #1).
+
+---
+
+### P2.6b — Pure-SaaS Opt-In Static-Only Mode & Shadow/Quarantine Workflow (`[x]` Completed)
+
+> *Implementation note:* Core config validation, engine completeness gate, `<=5%` tranche clamping, `MEDIUM` confidence / no-regret banners across `table`/`markdown`/`json`/`html`/`trimtab_static_only_mode`, `actionMode: "quarantine"` across Alloy/PromRW/OTel synthesizers, Helm chart schema/values, Safety Matrix tests, and usage docs (`docs/STATIC_ONLY_AND_QUARANTINE.md`) are complete. When `P2.5` (GitOps PR actuator) and `P2.6` (`k8sConsumers.inCluster: true`) are built, `P2.5` PR bodies will render the existing Markdown warning banner automatically and `P2.6` in-cluster K8s discovery will satisfy `k8s_consumers` in `evaluateStaticOnlyCompleteness`.
+
+- **Goal:** Enable pure-SaaS telemetry backend users (Grafana Cloud, AWS AMP, GCP GMP, Azure Managed Prometheus, Chronosphere, etc.) who lack server-side query logs to use Trimtab safely without weakening Invariant #1's default or Human-in-the-Loop guarantees.
+- **Strict Defaults (Preserved Everywhere):**
+  - `policy.allowStaticOnlyDrops` defaults to `false`: without runtime query logs covering `>= minObservationWindow`, Trimtab stays strictly in **Report-Only** mode.
+  - **Human-in-the-Loop Default:** Trimtab **never** autonomously drops metrics or activates/applies drop rules itself (CronJob `analyze` stays Report-Only; `P2.5` GitOps PRs require human review and merge; CLI requires explicit `trimtab synth --activate`). Users always review the report and explicitly choose their action.
+- **High-Friction Opt-In & Completeness Gate (`pkg/config/`, `pkg/engine/`):**
+  - Setting `policy.allowStaticOnlyDrops: true` still **fails closed** (stays Report-Only) unless comprehensive static discovery is configured and succeeds with `0` hard fetch errors and `0` baseline drift trips across all 5 consumer categories:
+    1. **Dashboards:** `usage.grafana` and/or `usage.perses`.
+    2. **Rules & Rulers:** `usage.rulers` and/or `usage.promRules`.
+    3. **Kubernetes Workload Consumers:** `usage.k8sConsumers` (`inCluster: true` from `P2.6` or manifest globs covering KEDA, `prometheus-adapter`, Argo Rollouts, Flagger).
+    4. **Alert Routing & Templating:** `usage.alertmanager`.
+    5. **SLO Specifications:** `usage.slo`.
+  - **Explicit Attestation for Unused Categories:** If an organization genuinely does not run one of these categories (e.g., no SLO tool), they must explicitly attest via `policy.staticOnlyAcknowledgeUnused: []string` (e.g., `["slo"]`); any unattested missing category hard-blocks static-only drop synthesis.
+- **Elevated Safety Rails (`pkg/config/`, `pkg/engine/`, `pkg/report/`):**
+  - **Tighter Tranche Cap:** Add `policy.staticOnlyMaxDropPercentPerTranche` (default `5.0`, validation hard-capped at `<= 5.0%` instead of the standard `15%`), never splitting metric families.
+  - **Mandatory Human Approval:** Requires explicit human CLI action (`trimtab synth --activate`) or human-approved GitOps PR (`P2.5` — never auto-merged, never direct collector mutation).
+  - **Explicit `MEDIUM` Confidence & No-Regret Banner:** Sets `Confidence = MEDIUM` and renders a prominent warning banner (`NO RUNTIME QUERY LOG — STATIC-ONLY OPT-IN: Ad-hoc scripts/external consumers and automated Regret Detection are NOT active`) across `table`, `markdown` (including `P2.5` GitOps PR bodies), `json`, and `html` reports.
+  - **All Core Guards Still Enforced:** `first_seen_at >= minObservationWindow`, default `neverDrop`, wildcard-protector exclusion, recording-rule transitive DAG, and HWM Baseline Drift Guard all remain active.
+- **Optional Shadow / Quarantine Drop Workflow (`synthesizer.actionMode: "drop" | "quarantine"`, `pkg/synthesizer/alloy/`, `pkg/synthesizer/promrw/`, `pkg/synthesizer/otel/`):**
+  - Instead of immediately hard-dropping candidate families, operators can configure `synthesizer.actionMode: "quarantine"` (default `"drop"`) to drop candidates from the expensive primary SaaS sink while routing **only** those candidates to a cheap local short-retention Prometheus/VictoriaMetrics or secondary `remote_write` target for a soak period before manually promoting to hard-drop:
+    - **Grafana Alloy (`pkg/synthesizer/alloy/`):** Add optional `argument "quarantine_forward_to" { optional = true }` to `declare "drop_unused"`; primary `prometheus.relabel` drops candidate families (`action = "drop"`), while a parallel `prometheus.relabel` (`action = "keep"`) forwards only candidate families to `quarantine_forward_to`.
+    - **Prometheus `remote_write` (`pkg/synthesizer/promrw/`):** Primary `write_relabel_configs` drops candidates + optional secondary quarantine `remote_write` entry (`action: keep`) targeting `synthesizer.promRW.quarantineURL`.
+    - **OTel Collector (`pkg/synthesizer/otel/`):** Deterministic primary `filter/trimtab` drop + optional secondary quarantine routing/filter overlay (still zero heuristic OTLP name guessing).
+  - Lets operators verify zero query/alert impact against quarantine storage or collector metrics before manually promoting a tranche to hard-drop.
+- **Verification & Exit Criteria:**
+  - Safety Matrix tests confirming: (1) default `allowStaticOnlyDrops: false` stays Report-Only without query logs even with all static sources configured; (2) `allowStaticOnlyDrops: true` fails closed if any unattested static category is omitted or has fetch errors; (3) complete static sources clamp tranches to `<= 5%`, keep `analyze` observation-only, and emit `MEDIUM` confidence + no-regret warning banners across all report formats and PR bodies.
+  - Golden tests + `prometheus/model/relabel` execution tests for `quarantine` mode (primary sink drops candidates, quarantine sink keeps candidates, 0-candidate pass-through).
 
 ---
 
@@ -469,12 +506,13 @@ All 11 Non-Negotiable Safety Invariants in [AGENT.md](../AGENT.md#L30-L49) MUST 
   - `api/v1alpha1/`: `groupversion_info.go` (`trimtab.io/v1alpha1`) and CRD Go types:
     - `TelemetryAuditPolicy`: `spec` mirrors `config.Config` (`inventory`, `usage`, `policy`, `synthesizer`, `attribution`, `actuator`, `scheduleInterval`, `ledgerRef`), plus `inClusterDiscovery` toggles for `ScaledObject`, `AnalysisTemplate`, `PrometheusRule`; `status` tracks `lastAuditTime`, `queryLogCoveredDays`, `activeTranche`, `totalTranches`, `safetyBlocked`, `conditions`.
     - `TelemetryBudget`: `spec` (`team`, `policyRef`, `maxActiveSeries`, `maxMonthlyCostUSD`, `warnThresholdPercent`); `status` (`activeSeries`, `droppableSeries`, `monthlyCostUSD`, `utilizationPercent`, `state: WithinBudget|Warning|Exceeded`, `conditions`).
-    - `TelemetryRecommendation`: materialized by the controller per policy (`spec.approvalMode: auto|manual`, `spec.approvedTranche`, `spec.breakGlassUntil`, `spec.acknowledgedBaselineShift`); `status` mirrors `ActiveDrops`, `ProjectedDrops`, `DeadRecordingRules`, `LabelCollapseAdvisories`, `Regrets`, and synthesized ConfigMap/Secret reference.
+    - `TelemetryRecommendation`: materialized by the controller per policy (`spec.approvalMode: manual` — autonomous/auto-drop activation is disallowed to preserve the Human-in-the-Loop default, `spec.approvedTranche`, `spec.breakGlassUntil`, `spec.acknowledgedBaselineShift`); `status` mirrors `ActiveDrops`, `ProjectedDrops`, `DeadRecordingRules`, `LabelCollapseAdvisories`, `Regrets`, and synthesized ConfigMap/Secret reference.
   - `internal/controller/`: `controller-runtime` reconcilers for all 3 CRDs + ConfigMap/PVC `StateLedger` backend (`pkg/state` `Store` interface implemented for file, ConfigMap, and in-memory).
   - `cmd/trimtab-operator/`: separate operator binary entrypoint so `cmd/trimtab` CLI stays fast and dependency-light for non-K8s users; includes `/metrics` (merged with `pkg/exporter`), `/healthz`, `/readyz`, and leader election.
   - `deploy/operator/`: generated CRD YAML (`controller-gen`), RBAC (`ClusterRole` read-only on `ScaledObject`/`PrometheusRule`/`AnalysisTemplate`/`Canary` + read/write on Trimtab CRDs and output ConfigMaps), and `Deployment`. Extend `.github/workflows/release.yml`, `.goreleaser.yaml`, and `charts/trimtab/` (`P2.1d`) with an optional `mode: operator` profile publishing the `trimtab-operator` multi-arch container image and CRDs alongside the lean CronJob default.
   - `Tiltfile` & `scripts/local-k8s.sh`: add optional operator dev deployment profile in Kind.
 - **Safety Guarantees:**
+  - **Human-in-the-Loop Enforcement:** Operator reconciliation only surfaces recommendations and applies human-approved tranches (`spec.approvalMode: manual`, explicit `spec.approvedTranche`); it never autonomously activates drops.
   - **`breakGlassUntil`:** When `now < recommendation.Spec.BreakGlassUntil`, the controller immediately sets `ReportOnly`/override mode and writes a zero-drop pass-through/no-op artifact to the output ConfigMap (and triggers Regret/PR if GitOps enabled), **without** permanently polluting `neverDrop`; once `BreakGlassUntil` expires, normal state resumes.
 - **Verification & Exit Criteria:**
   - `envtest` (or mocked `sigs.k8s.io/controller-runtime/pkg/client/fake`) reconciler tests for: initial Report-Only cold-start status, tranche advancement after `soakWindow`, manual approval gate, `breakGlassUntil` immediate pass-through, and `TelemetryBudget` status transitions.

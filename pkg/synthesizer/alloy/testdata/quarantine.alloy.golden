@@ -1,0 +1,40 @@
+// Managed by Trimtab — DO NOT EDIT MANUALLY
+// Audit: 2026-11-21 | Coverage: 30/30d | Action: QUARANTINE | Tranche 1 of 4 (14.8% series) | Regrets: 0
+declare "drop_unused" {
+  argument "forward_to" {
+    optional = false
+  }
+  argument "quarantine_forward_to" {
+    optional = true
+    default  = []
+  }
+  export "receiver" {
+    value = prometheus.relabel.trimtab_fanout.receiver
+  }
+
+  prometheus.relabel "trimtab_fanout" {
+    forward_to = [prometheus.relabel.trimtab_drop.receiver, prometheus.relabel.trimtab_quarantine.receiver]
+  }
+
+  prometheus.relabel "trimtab_drop" {
+    forward_to = argument.forward_to.value
+
+    // Drop quarantined candidates from expensive primary sink.
+    rule {
+      source_labels = ["__name__"]
+      regex         = "checkout_legacy_cart_gauge|orders_deprecated_latency_seconds_(bucket|sum|count|created)"
+      action        = "drop"
+    }
+  }
+
+  prometheus.relabel "trimtab_quarantine" {
+    forward_to = argument.quarantine_forward_to.value
+
+    // Keep ONLY quarantined candidates on secondary quarantine sink.
+    rule {
+      source_labels = ["__name__"]
+      regex         = "checkout_legacy_cart_gauge|orders_deprecated_latency_seconds_(bucket|sum|count|created)"
+      action        = "keep"
+    }
+  }
+}

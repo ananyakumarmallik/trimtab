@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"trimtab.io/trimtab/pkg/config"
@@ -67,6 +68,10 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 	if targetName == "" {
 		targetName = in.Config.Synthesizer.Target
 	}
+	actionMode := strings.ToLower(strings.TrimSpace(in.Config.Synthesizer.ActionMode))
+	if actionMode == "" {
+		actionMode = "drop"
+	}
 
 	report := &metrics.AuditReport{
 		Name:             in.Config.Name,
@@ -74,6 +79,7 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 		WindowDays:       in.Config.Policy.MinObservationWindow.Days(),
 		SoakWindow:       in.Config.Policy.SoakWindow.Duration(),
 		Target:           targetName,
+		ActionMode:       actionMode,
 		ProtectedReasons: make(map[string]string),
 	}
 	report.Safety.RequiredWindowDays = in.Config.Policy.MinObservationWindow.Days()
@@ -217,16 +223,22 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 	} else if len(in.HardFetchErrors) == 0 {
 		UpdateBaselineCounts(ledger, currCounts, in.AcceptBaselineShift)
 	}
+	if len(in.HardFetchErrors) == 0 && in.QueryLog != nil {
+		for _, cur := range in.QueryLog.UpdatedCursors {
+			ledger.SetQueryLogCursor(cur)
+		}
+	}
 
-	// 6. Cold-Start / Query-Log Coverage Gate (Invariant #1)
+	// 6. Cold-Start / Query-Log Coverage Gate (Invariant #1) & P2.6b Pure-SaaS Opt-In Gate
 	requiredDays := in.Config.Policy.MinObservationWindow.Days()
-	if !report.Safety.QueryLogConfigured {
+	queryLogSufficient := report.Safety.QueryLogConfigured && ledger.QueryLogCoverage.CoveredDays+1e-6 >= requiredDays
+	if queryLogSufficient {
+		report.Summary.Confidence = metrics.ConfidenceHigh
+	} else if !in.Config.Policy.AllowStaticOnlyDrops {
 		report.Safety.ReportOnly = true
-		report.Safety.BlockReasons = append(report.Safety.BlockReasons, "no runtime query log configured — staying in Report-Only mode (projected savings only)")
-		report.Summary.Confidence = metrics.ConfidenceMedium
-	} else if ledger.QueryLogCoverage.CoveredDays+1e-6 < requiredDays {
-		report.Safety.ReportOnly = true
-		if minObsDur > 0 && minObsDur < 24*time.Hour {
+		if !report.Safety.QueryLogConfigured {
+			report.Safety.BlockReasons = append(report.Safety.BlockReasons, "no runtime query log configured — staying in Report-Only mode (projected savings only)")
+		} else if minObsDur > 0 && minObsDur < 24*time.Hour {
 			coveredDur := time.Duration(ledger.QueryLogCoverage.CoveredDays * float64(24*time.Hour))
 			report.Safety.BlockReasons = append(report.Safety.BlockReasons, fmt.Sprintf(
 				"query log coverage %s/%s < minObservationWindow — staying in Report-Only mode (projected savings only)",
@@ -240,7 +252,23 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 		}
 		report.Summary.Confidence = metrics.ConfidenceMedium
 	} else {
-		report.Summary.Confidence = metrics.ConfidenceHigh
+		missingCats, ackedCats := evaluateStaticOnlyCompleteness(in)
+		report.Summary.Confidence = metrics.ConfidenceMedium
+		report.Safety.StaticOnlyAcknowledgedUnused = ackedCats
+		if len(missingCats) > 0 {
+			report.Safety.ReportOnly = true
+			report.Safety.StaticOnlyMissingCategories = missingCats
+			report.Safety.BlockReasons = append(report.Safety.BlockReasons, fmt.Sprintf(
+				"static-only opt-in blocked: missing unattested static discovery categories [%s] — configure them or explicitly attest via policy.staticOnlyAcknowledgeUnused",
+				strings.Join(missingCats, ", "),
+			))
+		} else {
+			report.Safety.ReportOnly = false
+			report.Safety.StaticOnlyMode = true
+			report.Safety.Warnings = append(report.Safety.Warnings,
+				"NO RUNTIME QUERY LOG — STATIC-ONLY OPT-IN: Ad-hoc scripts/external consumers and automated Regret Detection are NOT active. Tranches are capped at <= 5%; review every candidate carefully and consider synthesizer.actionMode: quarantine before hard-dropping.",
+			)
+		}
 	}
 
 	// 7. Collect all UsageRefs, detect Wildcard Protectors, and filter ExcludeSources (Invariant #6)
@@ -344,6 +372,7 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 	var droppableCandidates []metrics.Recommendation
 	var existingActiveDrops []metrics.Recommendation
 	var coldStartProjected []metrics.Recommendation
+	var staleFamilies []string
 	protectedCount := 0
 
 	for _, famName := range cat.OrderedNames {
@@ -462,7 +491,7 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 		obsDays := math.Round(f.ObservedDuration.Hours()/24.0*10) / 10
 		if !alreadyActive {
 			if f.Stats.TotalSeries <= 0 {
-				protectedCount++
+				staleFamilies = append(staleFamilies, famName)
 				report.ProtectedReasons[famName] = "0 active series in current inventory"
 				continue
 			}
@@ -577,6 +606,11 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 	report.Summary.DroppableSeries = totalDroppableSeries
 	report.Summary.DroppablePercent = droppablePct
 	report.Summary.ProtectedFamilies = protectedCount
+	if len(staleFamilies) > 0 {
+		sort.Strings(staleFamilies)
+		report.StaleFamilies = staleFamilies
+		report.Summary.StaleFamilies = len(staleFamilies)
+	}
 
 	// 11. Sanity-Abort Ceiling Check (Invariant #3: >80% droppable => broken query-log wiring)
 	if totalSeries > 0 && droppablePct > in.Config.Policy.MaxTotalDroppablePercent {
@@ -589,8 +623,21 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 	}
 
 	// 12. Tranched Rollout Planning & Soak Gate (Invariant #3)
+	// Enforce elevated <=5% tranche cap when operating under P2.6b static-only opt-in.
+	effectiveTrancheCap := in.Config.Policy.MaxDropPercentPerTranche
+	if report.Safety.StaticOnlyMode {
+		staticCap := in.Config.Policy.StaticOnlyMaxDropPercentPerTranche
+		if staticCap <= 0 || staticCap > 5.0 {
+			staticCap = 5.0
+		}
+		if staticCap < effectiveTrancheCap {
+			effectiveTrancheCap = staticCap
+		}
+	}
+	report.Summary.MaxDropPercentPerTranche = effectiveTrancheCap
+
 	// Plan tranches across new candidates (or all droppable on first rollout).
-	plannedTranches, oversized := PlanTranches(droppableCandidates, totalSeries, in.Config.Policy.MaxDropPercentPerTranche)
+	plannedTranches, oversized := PlanTranches(droppableCandidates, totalSeries, effectiveTrancheCap)
 	report.OversizedFamilies = oversized
 	if len(oversized) > 0 {
 		for _, ov := range oversized {
@@ -752,7 +799,7 @@ func Analyze(ctx context.Context, in AnalyzeInput) (*metrics.AuditReport, error)
 	// 13. Advisory High-Cardinality Unused Labels (`without`-based collapse, Invariant #9)
 	if in.Config.Inventory.CollapseQueriesEnabled() && in.CollapseEvaluator != nil {
 		report.LabelCollapseAdvisories = computeLabelCollapseAdvisories(
-			ctx, cat, usageIdx, in.CollapseEvaluator, in.Config.Inventory.MaxCollapseFamilies,
+			ctx, cat, usageIdx, in.CollapseEvaluator, in.Config.Inventory.MaxCollapseFamilies, in.Config.Inventory.QueryConcurrency,
 		)
 	}
 
@@ -1078,6 +1125,7 @@ func computeLabelCollapseAdvisories(
 	usageIdx *metrics.UsageIndex,
 	eval prometheus.CollapseEvaluator,
 	maxFamilies int,
+	concurrency int,
 ) []metrics.LabelCollapseAdvisory {
 	// Evaluate live families sorted by descending series count (bounded by maxFamilies).
 	type candidate struct {
@@ -1125,19 +1173,86 @@ func computeLabelCollapseAdvisories(
 		cands = cands[:maxFamilies]
 	}
 
-	var advisories []metrics.LabelCollapseAdvisory
-	for _, c := range cands {
-		combined, singles, err := eval.EstimateCollapse(ctx, c.targetMetric, c.unusedLabels, c.targetSeries)
-		if err != nil || (combined == nil && len(singles) == 0) {
-			continue
+	results := make([]*metrics.LabelCollapseAdvisory, len(cands))
+	if len(cands) > 0 {
+		workers := concurrency
+		if workers <= 0 {
+			workers = 4
 		}
-		advisories = append(advisories, metrics.LabelCollapseAdvisory{
-			FamilyName:           c.fam.Name,
-			TargetMetric:         c.targetMetric,
-			UnusedLabels:         c.unusedLabels,
-			CombinedEstimate:     combined,
-			SingleLabelEstimates: singles,
-		})
+		if workers > len(cands) {
+			workers = len(cands)
+		}
+		ch := make(chan int, len(cands))
+		for i := range cands {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range ch {
+					c := cands[idx]
+					combined, singles, err := eval.EstimateCollapse(ctx, c.targetMetric, c.unusedLabels, c.targetSeries)
+					if err != nil || (combined == nil && len(singles) == 0) {
+						continue
+					}
+					results[idx] = &metrics.LabelCollapseAdvisory{
+						FamilyName:           c.fam.Name,
+						TargetMetric:         c.targetMetric,
+						UnusedLabels:         c.unusedLabels,
+						CombinedEstimate:     combined,
+						SingleLabelEstimates: singles,
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var advisories []metrics.LabelCollapseAdvisory
+	for _, adv := range results {
+		if adv != nil {
+			advisories = append(advisories, *adv)
+		}
 	}
 	return advisories
+}
+
+func evaluateStaticOnlyCompleteness(in AnalyzeInput) (missing, acknowledged []string) {
+	ackSet := make(map[string]struct{}, len(in.Config.Policy.StaticOnlyAcknowledgeUnused))
+	for _, a := range in.Config.Policy.StaticOnlyAcknowledgeUnused {
+		ackSet[strings.ToLower(strings.TrimSpace(a))] = struct{}{}
+	}
+
+	u := in.Config.Usage
+	hasDashboards := (u.Grafana != nil && (u.Grafana.URL != "" || u.Grafana.DashboardsDir != "") && in.Grafana != nil) ||
+		(u.Perses != nil && (u.Perses.URL != "" || u.Perses.DashboardsDir != "") && in.Perses != nil)
+	hasRules := (len(u.Rulers) > 0 && in.Ruler != nil) || (len(u.PromRules) > 0 && in.PromRules != nil)
+	hasK8s := u.K8sConsumers != nil && len(u.K8sConsumers.Globs) > 0 && in.K8sConsumers != nil
+	hasAlertmanager := u.Alertmanager != nil && (len(u.Alertmanager.ConfigPaths) > 0 || u.Alertmanager.URL != "") && in.Alertmanager != nil
+	hasSLO := u.SLO != nil && len(u.SLO.Globs) > 0 && in.SLO != nil
+
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"dashboards", hasDashboards},
+		{"rules", hasRules},
+		{"k8s_consumers", hasK8s},
+		{"alertmanager", hasAlertmanager},
+		{"slo", hasSLO},
+	}
+	for _, c := range checks {
+		if c.ok {
+			continue
+		}
+		if _, ack := ackSet[c.name]; ack {
+			acknowledged = append(acknowledged, c.name)
+		} else {
+			missing = append(missing, c.name)
+		}
+	}
+	return missing, acknowledged
 }
