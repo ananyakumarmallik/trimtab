@@ -67,7 +67,13 @@ helm upgrade --install trimtab ./charts/trimtab \
 ```
 
 > [!NOTE]
-> On clusters whose default `StorageClass` uses `volumeBindingMode: WaitForFirstConsumer` (such as Kind's `rancher.io/local-path`, AWS `ebs-sc`, or GKE `standard-rwo`), the `trimtab-state` PVC stays `Pending` until a Pod mounts it. Because this chart schedules a `CronJob` rather than an always-on Deployment, omit `--wait` during `helm upgrade --install` (especially under Helm v4) and run `helm test` or trigger an immediate manual Job (`kubectl create job --from=cronjob/trimtab ...`) to bind the volume.
+> On clusters whose default `StorageClass` uses `volumeBindingMode: WaitForFirstConsumer` (such as Kind's `rancher.io/local-path`, AWS `ebs-sc`, or GKE `standard-rwo`), the `trimtab-state` PVC stays `Pending` until a Pod mounts it. Because this chart schedules a `CronJob` rather than an always-on Deployment, **omit `--wait`** during `helm upgrade --install` (especially under Helm v4) and immediately run a bootstrap Job so the PVC binds right away:
+>
+> ```bash
+> helm upgrade --install trimtab ./charts/trimtab -n trimtab --create-namespace -f my-values.yaml
+> kubectl create job --from=cronjob/trimtab trimtab-init -n trimtab
+> kubectl wait --for=condition=complete job/trimtab-init -n trimtab --timeout=120s
+> ```
 
 ### 3. Verify connectivity with `helm test`
 
@@ -82,6 +88,38 @@ This runs a short-lived Pod executing `trimtab doctor --config /etc/trimtab/trim
 ```bash
 kubectl create job --from=cronjob/trimtab trimtab-manual -n trimtab
 kubectl logs -n trimtab -l job-name=trimtab-manual -f
+```
+
+---
+
+## Day-2 Operations (One-Shot Jobs Against the RWO State Ledger PVC)
+
+Because `trimtab-state` uses a `ReadWriteOnce` PVC and the scheduled CronJob runs `trimtab analyze` (strictly observation-only), Day-2 lifecycle actions run as short-lived one-shot Jobs on the same node/PVC. Temporarily suspend the CronJob while running mutating commands so two Pods never contend on the RWO volume:
+
+```bash
+# 1. Pause scheduled CronJob runs while operating on the RWO ledger
+kubectl patch cronjob trimtab -n trimtab -p '{"spec":{"suspend":true}}'
+
+# 2. Preview next tranche rules without mutating the ledger
+kubectl create job --from=cronjob/trimtab trimtab-preview -n trimtab --dry-run=client -o json \
+  | jq '.spec.template.spec.containers[0].args = ["synth","--config","/etc/trimtab/trimtab.yaml","--preview-next","--out","-"]' \
+  | kubectl apply -f -
+kubectl logs -n trimtab -l job-name=trimtab-preview -f
+
+# 3. Explicitly activate the next eligible tranche (writes outputPath on /var/lib/trimtab)
+kubectl create job --from=cronjob/trimtab trimtab-activate -n trimtab --dry-run=client -o json \
+  | jq '.spec.template.spec.containers[0].args = ["synth","--config","/etc/trimtab/trimtab.yaml","--activate"]' \
+  | kubectl apply -f -
+kubectl wait --for=condition=complete job/trimtab-activate -n trimtab --timeout=120s
+
+# 4. Confirm a pending_confirmation tranche manually or resolve a reverted regret block
+#    Replace args with "--confirm-tranche" or "--resolve-regret" (or "--full-rescan" to bypass incremental query-log cursors):
+kubectl create job --from=cronjob/trimtab trimtab-confirm -n trimtab --dry-run=client -o json \
+  | jq '.spec.template.spec.containers[0].args = ["analyze","--config","/etc/trimtab/trimtab.yaml","--confirm-tranche"]' \
+  | kubectl apply -f -
+
+# 5. Resume scheduled observation audits
+kubectl patch cronjob trimtab -n trimtab -p '{"spec":{"suspend":false}}'
 ```
 
 ---
@@ -194,7 +232,7 @@ config:
 | `persistence.mountPath` | string | `/var/lib/trimtab` | Container mount path for State Ledger |
 | `env` / `envFrom` | list | `[]` | Env vars and Secret refs passed to CronJob and `doctor` pods |
 | `extraVolumes` / `extraVolumeMounts` | list | `[]` | Extra volumes/mounts for TLS certs or fixture files |
-| `config` | object | see `values.yaml` | Full Trimtab YAML configuration mounted at `/etc/trimtab/trimtab.yaml` |
+| `config` | object | see `values.yaml` | Full Trimtab YAML configuration mounted at `/etc/trimtab/trimtab.yaml` (supports `inventory.queryConcurrency`, `inventory.seriesCountBatchSize`, `inventory.queryRateLimit`, `usage.queryLogs[].cursorOverlap`, `usage.queryLogs[].disableIncremental`, `policy.allowStaticOnlyDrops`, `synthesizer.actionMode` — see [../../docs/STATIC_ONLY_AND_QUARANTINE.md](../../docs/STATIC_ONLY_AND_QUARANTINE.md)) |
 
 ---
 
