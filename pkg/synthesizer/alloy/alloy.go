@@ -25,6 +25,7 @@ const (
 // Options configures Grafana Alloy synthesis output modes.
 type Options struct {
 	Mode               Mode
+	ActionMode         string // "drop" (default) or "quarantine"
 	ConfigMapName      string
 	ConfigMapNamespace string
 	ConfigMapKey       string
@@ -46,6 +47,10 @@ func New(opts ...Options) *Synthesizer {
 	if o.Mode == "" {
 		o.Mode = ModeModule
 	}
+	if o.ActionMode == "" {
+		o.ActionMode = "drop"
+	}
+	o.ActionMode = strings.ToLower(strings.TrimSpace(o.ActionMode))
 	if o.ConfigMapName == "" {
 		o.ConfigMapName = "trimtab-alloy-rules"
 	}
@@ -82,6 +87,11 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 	default:
 		return nil, fmt.Errorf("alloy unsupported mode %q", s.opts.Mode)
 	}
+	switch s.opts.ActionMode {
+	case "", "drop", "quarantine":
+	default:
+		return nil, fmt.Errorf("alloy unsupported actionMode %q (expected \"drop\" or \"quarantine\")", s.opts.ActionMode)
+	}
 
 	auditDate := report.GeneratedAt.UTC().Format("2006-01-02")
 	if report.GeneratedAt.IsZero() {
@@ -91,7 +101,8 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 	regexTerms, droppedFamilies, droppedSeries := synthesizer.CollectRelabelTerms(report.ActiveDrops)
 	chunks := synthesizer.ChunkRelabelRegexes(regexTerms, s.opts.MaxTermsPerRule)
 
-	headerComment := buildHeaderComment(report, auditDate)
+	quarantine := s.opts.ActionMode == "quarantine"
+	headerComment := buildHeaderComment(report, auditDate, quarantine)
 
 	switch s.opts.Mode {
 	case ModeRelabelRules:
@@ -103,6 +114,10 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 		} else {
 			b.WriteString("// Prometheus/Alloy relabel regexes are implicitly anchored.\n")
 			writeAlloyRuleBlocks(&b, "", chunks)
+			if quarantine {
+				b.WriteString("// Quarantine keep rules (use mode: \"module\" for dual-sink fan-out with quarantine_forward_to):\n")
+				writeAlloyQuarantineCommentedRules(&b, chunks)
+			}
 		}
 		return &synthesizer.GeneratedArtifact{
 			Filename:        "trimtab-relabel-rules.alloy",
@@ -113,7 +128,7 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 		}, nil
 
 	case ModeConfigMap:
-		moduleContent := renderModule(headerComment, chunks)
+		moduleContent := renderModule(headerComment, chunks, quarantine)
 		cm := renderConfigMapYAML(s.opts, moduleContent)
 		return &synthesizer.GeneratedArtifact{
 			Filename:        "trimtab-alloy-configmap.yaml",
@@ -124,7 +139,7 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 		}, nil
 
 	default: // ModeModule
-		moduleContent := renderModule(headerComment, chunks)
+		moduleContent := renderModule(headerComment, chunks, quarantine)
 		return &synthesizer.GeneratedArtifact{
 			Filename:        "trimtab.alloy",
 			Content:         moduleContent,
@@ -135,11 +150,25 @@ func (s *Synthesizer) Synthesize(report *metrics.AuditReport) (*synthesizer.Gene
 	}
 }
 
-func buildHeaderComment(report *metrics.AuditReport, auditDate string) string {
+func buildHeaderComment(report *metrics.AuditReport, auditDate string, quarantine bool) string {
 	if report.Safety.ReportOnly || report.Safety.Blocked {
+		if quarantine {
+			return fmt.Sprintf(
+				"// Audit: %s | Coverage: %.0f/%.0fd | Mode: PASS-THROUGH / QUARANTINE-EMPTY (0 drops synthesized) | Regrets: %d\n",
+				auditDate, report.Safety.QueryLogCoveredDays, report.Safety.RequiredWindowDays, len(report.Regrets),
+			)
+		}
 		return fmt.Sprintf(
 			"// Audit: %s | Coverage: %.0f/%.0fd | Mode: PASS-THROUGH (0 drops synthesized) | Regrets: %d\n",
 			auditDate, report.Safety.QueryLogCoveredDays, report.Safety.RequiredWindowDays, len(report.Regrets),
+		)
+	}
+	if quarantine {
+		return fmt.Sprintf(
+			"// Audit: %s | Coverage: %.0f/%.0fd | Action: QUARANTINE | Tranche %d of %d (%.1f%% series) | Regrets: %d\n",
+			auditDate, report.Safety.QueryLogCoveredDays, report.Safety.RequiredWindowDays,
+			report.Summary.ActiveTranche, report.Summary.TotalTranches,
+			report.Summary.SynthesizedPercent, len(report.Regrets),
 		)
 	}
 	return fmt.Sprintf(
@@ -150,7 +179,10 @@ func buildHeaderComment(report *metrics.AuditReport, auditDate string) string {
 	)
 }
 
-func renderModule(headerComment string, chunks []string) string {
+func renderModule(headerComment string, chunks []string, quarantine bool) string {
+	if quarantine {
+		return renderQuarantineModule(headerComment, chunks)
+	}
 	var b strings.Builder
 	b.WriteString("// Managed by Trimtab — DO NOT EDIT MANUALLY\n")
 	b.WriteString(headerComment)
@@ -174,6 +206,84 @@ func renderModule(headerComment string, chunks []string) string {
 	b.WriteString("  }\n")
 	b.WriteString("}\n")
 	return b.String()
+}
+
+func renderQuarantineModule(headerComment string, chunks []string) string {
+	var b strings.Builder
+	b.WriteString("// Managed by Trimtab — DO NOT EDIT MANUALLY\n")
+	b.WriteString(headerComment)
+	b.WriteString("declare \"drop_unused\" {\n")
+	b.WriteString("  argument \"forward_to\" {\n")
+	b.WriteString("    optional = false\n")
+	b.WriteString("  }\n")
+	b.WriteString("  argument \"quarantine_forward_to\" {\n")
+	b.WriteString("    optional = true\n")
+	b.WriteString("    default  = []\n")
+	b.WriteString("  }\n")
+	b.WriteString("  export \"receiver\" {\n")
+	b.WriteString("    value = prometheus.relabel.trimtab_fanout.receiver\n")
+	b.WriteString("  }\n\n")
+	b.WriteString("  prometheus.relabel \"trimtab_fanout\" {\n")
+	b.WriteString("    forward_to = [prometheus.relabel.trimtab_drop.receiver, prometheus.relabel.trimtab_quarantine.receiver]\n")
+	b.WriteString("  }\n\n")
+	b.WriteString("  prometheus.relabel \"trimtab_drop\" {\n")
+	b.WriteString("    forward_to = argument.forward_to.value\n")
+	if len(chunks) == 0 {
+		b.WriteString("\n    // No active drop rules (valid pass-through).\n")
+	} else {
+		b.WriteString("\n    // Drop quarantined candidates from expensive primary sink.\n")
+		writeAlloyRuleBlocks(&b, "    ", chunks)
+	}
+	b.WriteString("  }\n\n")
+	b.WriteString("  prometheus.relabel \"trimtab_quarantine\" {\n")
+	b.WriteString("    forward_to = argument.quarantine_forward_to.value\n")
+	if len(chunks) == 0 {
+		b.WriteString("\n    // No active quarantine candidates (drop all on quarantine branch).\n")
+		b.WriteString("    rule {\n")
+		b.WriteString("      source_labels = [\"__name__\"]\n")
+		b.WriteString("      regex         = \".+\"\n")
+		b.WriteString("      action        = \"drop\"\n")
+		b.WriteString("    }\n")
+	} else {
+		b.WriteString("\n    // Keep ONLY quarantined candidates on secondary quarantine sink.\n")
+		writeAlloyQuarantineRuleBlocks(&b, "    ", chunks)
+	}
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func writeAlloyQuarantineRuleBlocks(b *strings.Builder, indent string, chunks []string) {
+	if len(chunks) == 1 {
+		fmt.Fprintf(b, "%srule {\n", indent)
+		fmt.Fprintf(b, "%s  source_labels = [\"__name__\"]\n", indent)
+		fmt.Fprintf(b, "%s  regex         = %q\n", indent, chunks[0])
+		fmt.Fprintf(b, "%s  action        = \"keep\"\n", indent)
+		fmt.Fprintf(b, "%s}\n", indent)
+		return
+	}
+	for _, chunk := range chunks {
+		fmt.Fprintf(b, "%srule {\n", indent)
+		fmt.Fprintf(b, "%s  source_labels = [\"__name__\"]\n", indent)
+		fmt.Fprintf(b, "%s  regex         = %q\n", indent, chunk)
+		fmt.Fprintf(b, "%s  target_label  = \"__tmp_trimtab_quarantine\"\n", indent)
+		fmt.Fprintf(b, "%s  replacement   = \"1\"\n", indent)
+		fmt.Fprintf(b, "%s  action        = \"replace\"\n", indent)
+		fmt.Fprintf(b, "%s}\n", indent)
+	}
+	fmt.Fprintf(b, "%srule {\n", indent)
+	fmt.Fprintf(b, "%s  source_labels = [\"__tmp_trimtab_quarantine\"]\n", indent)
+	fmt.Fprintf(b, "%s  regex         = \"1\"\n", indent)
+	fmt.Fprintf(b, "%s  action        = \"keep\"\n", indent)
+	fmt.Fprintf(b, "%s}\n", indent)
+}
+
+func writeAlloyQuarantineCommentedRules(b *strings.Builder, chunks []string) {
+	var tmp strings.Builder
+	writeAlloyQuarantineRuleBlocks(&tmp, "", chunks)
+	for _, line := range strings.Split(strings.TrimRight(tmp.String(), "\n"), "\n") {
+		fmt.Fprintf(b, "// %s\n", line)
+	}
 }
 
 func writeAlloyRuleBlocks(b *strings.Builder, indent string, chunks []string) {

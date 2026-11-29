@@ -453,3 +453,137 @@ usage:
 		t.Fatal("expected error for conflicting alertmanager auth modes")
 	}
 }
+
+func TestP24LiveScaleAndCursorConfigDefaultsAndValidation(t *testing.T) {
+	def := DefaultConfig()
+	if def.Inventory.QueryConcurrency != 4 {
+		t.Errorf("default QueryConcurrency = %d, want 4", def.Inventory.QueryConcurrency)
+	}
+	if def.Inventory.SeriesCountBatchSize != 50 {
+		t.Errorf("default SeriesCountBatchSize = %d, want 50", def.Inventory.SeriesCountBatchSize)
+	}
+	if def.Inventory.QueryRateLimit != 0 {
+		t.Errorf("default QueryRateLimit = %v, want 0", def.Inventory.QueryRateLimit)
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "trimtab.yaml")
+	yamlContent := `
+inventory:
+  fixturePath: inv.json
+usage:
+  queryLogs:
+    - glob: logs/*.jsonl
+      cursorOverlap: 20m
+      disableIncremental: true
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if loaded.Inventory.QueryConcurrency != 4 || loaded.Inventory.SeriesCountBatchSize != 50 {
+		t.Fatalf("expected P2.4 inventory defaults applied, got %+v", loaded.Inventory)
+	}
+	if loaded.Usage.QueryLogs[0].CursorOverlap.Duration() != 20*time.Minute || !loaded.Usage.QueryLogs[0].DisableIncremental {
+		t.Fatalf("unexpected queryLogs cursor settings: %+v", loaded.Usage.QueryLogs[0])
+	}
+
+	badCases := []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"negative queryConcurrency", func(c *Config) { c.Inventory.QueryConcurrency = -1 }},
+		{"negative seriesCountBatchSize", func(c *Config) { c.Inventory.SeriesCountBatchSize = -5 }},
+		{"negative queryRateLimit", func(c *Config) { c.Inventory.QueryRateLimit = -0.5 }},
+		{"negative cursorOverlap", func(c *Config) {
+			c.Usage.QueryLogs = []QueryLogSourceConfig{{Glob: "logs/*.jsonl", CursorOverlap: Duration(-time.Minute)}}
+		}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := DefaultConfig()
+			c.Inventory.FixturePath = "inv.json"
+			tc.edit(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected validation failure for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestP26bStaticOnlyAndQuarantineConfig(t *testing.T) {
+	def := DefaultConfig()
+	if def.Policy.AllowStaticOnlyDrops {
+		t.Fatal("default AllowStaticOnlyDrops MUST be false")
+	}
+	if def.Policy.StaticOnlyMaxDropPercentPerTranche != 5.0 {
+		t.Fatalf("default StaticOnlyMaxDropPercentPerTranche = %v, want 5.0", def.Policy.StaticOnlyMaxDropPercentPerTranche)
+	}
+	if def.Synthesizer.ActionMode != "drop" {
+		t.Fatalf("default Synthesizer.ActionMode = %q, want drop", def.Synthesizer.ActionMode)
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "trimtab.yaml")
+	yamlContent := `
+inventory:
+  fixturePath: inv.json
+policy:
+  allowStaticOnlyDrops: true
+  staticOnlyAcknowledgeUnused: ["slo", "k8s_consumers"]
+  staticOnlyMaxDropPercentPerTranche: 4.5
+synthesizer:
+  target: promrw
+  actionMode: quarantine
+  promRW:
+    mode: remote_write
+    remoteWriteURL: https://saas.example.com/api/v1/write
+    quarantineURL: http://quarantine-vm.monitoring.svc:8428/api/v1/write
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !loaded.Policy.AllowStaticOnlyDrops || loaded.Policy.StaticOnlyMaxDropPercentPerTranche != 4.5 {
+		t.Fatalf("unexpected static-only policy: %+v", loaded.Policy)
+	}
+	if loaded.Synthesizer.ActionMode != "quarantine" || loaded.Synthesizer.PromRW.QuarantineName != "trimtab-quarantine" {
+		t.Fatalf("unexpected quarantine synthesizer config: %+v", loaded.Synthesizer)
+	}
+
+	badCases := []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"staticOnlyMaxDropPercentPerTranche > 5.0", func(c *Config) { c.Policy.StaticOnlyMaxDropPercentPerTranche = 5.1 }},
+		{"negative staticOnlyMaxDropPercentPerTranche", func(c *Config) { c.Policy.StaticOnlyMaxDropPercentPerTranche = -1 }},
+		{"unknown staticOnlyAcknowledgeUnused category", func(c *Config) { c.Policy.StaticOnlyAcknowledgeUnused = []string{"bogus"} }},
+		{"invalid synthesizer.actionMode", func(c *Config) { c.Synthesizer.ActionMode = "shadow_bad" }},
+		{"promrw remote_write quarantine missing quarantineURL", func(c *Config) {
+			c.Synthesizer.Target = "promrw"
+			c.Synthesizer.ActionMode = "quarantine"
+			c.Synthesizer.PromRW = &PromRWConfig{Mode: "remote_write", RemoteWriteURL: "https://saas.example.com/write"}
+		}},
+		{"promrw operator_patch quarantine missing quarantineURL", func(c *Config) {
+			c.Synthesizer.Target = "promrw"
+			c.Synthesizer.ActionMode = "quarantine"
+			c.Synthesizer.PromRW = &PromRWConfig{Mode: "prometheus_operator_patch", RemoteWriteURL: "https://saas.example.com/write"}
+		}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := DefaultConfig()
+			c.Inventory.FixturePath = "inv.json"
+			tc.edit(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

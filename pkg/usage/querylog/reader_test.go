@@ -1,6 +1,7 @@
 package querylog
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"trimtab.io/trimtab/pkg/config"
 	"trimtab.io/trimtab/pkg/metrics"
+	"trimtab.io/trimtab/pkg/state"
 )
 
 func TestOriginClassificationAndGlob(t *testing.T) {
@@ -389,4 +391,238 @@ func TestMimirRealLogfmtParsingAndExclusions(t *testing.T) {
 	if ref := seen["e2e_autoscaler_metric"]; ref.ClientCaller != "autoscaler/keda-standin-1.0" {
 		t.Errorf("expected ClientCaller=autoscaler/keda-standin-1.0 (not handler.go:430), got %q", ref.ClientCaller)
 	}
+}
+
+func TestIncrementalQueryLogCursorsLokiAndFiles(t *testing.T) {
+	t.Run("Loki cold scan -> delta scan -> config reset -> full-rescan -> fail-closed", func(t *testing.T) {
+		base := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+		t1 := base.Add(47 * time.Hour)            // 2026-11-21T23:00:00Z
+		run1Now := base.Add(48 * time.Hour)       // 2026-11-22T00:00:00Z
+		t2 := run1Now.Add(3 * time.Hour)          // 2026-11-22T03:00:00Z
+		run2Now := run1Now.Add(6 * time.Hour)     // 2026-11-22T06:00:00Z
+		overlap := 15 * time.Minute
+
+		allValues := [][2]string{
+			{strconv.FormatInt(base.Add(time.Hour).UnixNano(), 10), `level=info caller=grafana param_query="rate(cold_m[5m])"`},
+			{strconv.FormatInt(t1.Add(-5*time.Minute).UnixNano(), 10), `level=info caller=grafana param_query="rate(boundary_m[5m])"`},
+			{strconv.FormatInt(t1.UnixNano(), 10), `level=info caller=grafana param_query="rate(t1_m[5m])"`},
+			{strconv.FormatInt(t2.UnixNano(), 10), `level=info caller=grafana param_query="rate(delta_m[5m])"`},
+		}
+
+		var observedStarts []time.Time
+		failNext := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failNext {
+				http.Error(w, "loki outage", http.StatusInternalServerError)
+				return
+			}
+			startNs, _ := strconv.ParseInt(r.URL.Query().Get("start"), 10, 64)
+			endNs, _ := strconv.ParseInt(r.URL.Query().Get("end"), 10, 64)
+			observedStarts = append(observedStarts, time.Unix(0, startNs).UTC())
+
+			var vals [][2]string
+			for _, v := range allValues {
+				ns, _ := strconv.ParseInt(v[0], 10, 64)
+				if ns >= startNs && ns <= endNs {
+					vals = append(vals, v)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"resultType": "streams",
+					"result": []any{
+						map[string]any{"stream": map[string]string{"job": "mimir"}, "values": vals},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		src := config.QueryLogSourceConfig{
+			CursorOverlap: config.Duration(overlap),
+			Loki: &config.LokiQueryLogConfig{
+				URL:       srv.URL,
+				Query:     `{job="mimir"}`,
+				Window:    config.Duration(48 * time.Hour),
+				ChunkSize: config.Duration(72 * time.Hour),
+			},
+		}
+
+		// 1. Cold scan
+		res1, err := ReadSourcesWithOptions(context.Background(), ReadOptions{
+			Sources: []config.QueryLogSourceConfig{src},
+			Window:  48 * time.Hour,
+			Now:     run1Now,
+		})
+		if err != nil {
+			t.Fatalf("cold scan failed: %v", err)
+		}
+		if res1.IncrementalSources != 0 || len(res1.UpdatedCursors) != 1 {
+			t.Fatalf("expected 1 cursor after cold scan, inc=%d cursors=%d", res1.IncrementalSources, len(res1.UpdatedCursors))
+		}
+		if !observedStarts[0].Equal(run1Now.Add(-48 * time.Hour)) {
+			t.Fatalf("cold scan start = %v, want %v", observedStarts[0], run1Now.Add(-48*time.Hour))
+		}
+		var curKey string
+		for k := range res1.UpdatedCursors {
+			curKey = k
+		}
+		if !res1.UpdatedCursors[curKey].LastScannedAt.Equal(t1) {
+			t.Fatalf("LastScannedAt = %v, want %v", res1.UpdatedCursors[curKey].LastScannedAt, t1)
+		}
+
+		// 2. Delta scan: starts at t1 - 15m, includes boundary_m, t1_m, delta_m, NOT cold_m; RequestedWindow == run2Now - (t1 - 15m).
+		observedStarts = nil
+		res2, err := ReadSourcesWithOptions(context.Background(), ReadOptions{
+			Sources: []config.QueryLogSourceConfig{src},
+			Window:  48 * time.Hour,
+			Now:     run2Now,
+			Cursors: res1.UpdatedCursors,
+		})
+		if err != nil {
+			t.Fatalf("delta scan failed: %v", err)
+		}
+		wantStart := t1.Add(-overlap)
+		if len(observedStarts) != 1 || !observedStarts[0].Equal(wantStart) {
+			t.Fatalf("delta scan start = %v, want %v", observedStarts, wantStart)
+		}
+		if res2.IncrementalSources != 1 || res2.APIUserCount != 3 {
+			t.Fatalf("unexpected delta scan metrics: inc=%d api=%d", res2.IncrementalSources, res2.APIUserCount)
+		}
+		if res2.RequestedWindow != run2Now.Sub(wantStart) {
+			t.Fatalf("RequestedWindow = %v, want %v", res2.RequestedWindow, run2Now.Sub(wantStart))
+		}
+		if !res2.UpdatedCursors[curKey].LastScannedAt.Equal(t2) {
+			t.Fatalf("updated LastScannedAt = %v, want %v", res2.UpdatedCursors[curKey].LastScannedAt, t2)
+		}
+
+		// 3. Changing LogQL selector resets cursor to full window with warning
+		observedStarts = nil
+		changedSrc := src
+		changedCopy := *src.Loki
+		changedCopy.Query = `{job="mimir-prod"}`
+		changedSrc.Loki = &changedCopy
+		resReset, err := ReadSourcesWithOptions(context.Background(), ReadOptions{
+			Sources: []config.QueryLogSourceConfig{changedSrc},
+			Window:  48 * time.Hour,
+			Now:     run2Now,
+			Cursors: res2.UpdatedCursors,
+		})
+		if err != nil {
+			t.Fatalf("config reset scan failed: %v", err)
+		}
+		if !observedStarts[0].Equal(run2Now.Add(-48*time.Hour)) || resReset.IncrementalSources != 0 {
+			t.Fatalf("expected full scan after query change, start=%v inc=%d", observedStarts[0], resReset.IncrementalSources)
+		}
+		if len(resReset.Warnings) == 0 || !strings.Contains(resReset.Warnings[0], "resetting incremental cursor") {
+			t.Fatalf("expected cursor reset warning, got %v", resReset.Warnings)
+		}
+
+		// 4. FullRescan bypasses cursor
+		observedStarts = nil
+		resFull, err := ReadSourcesWithOptions(context.Background(), ReadOptions{
+			Sources:    []config.QueryLogSourceConfig{src},
+			Window:     48 * time.Hour,
+			Now:        run2Now,
+			Cursors:    res2.UpdatedCursors,
+			FullRescan: true,
+		})
+		if err != nil {
+			t.Fatalf("full rescan failed: %v", err)
+		}
+		if !observedStarts[0].Equal(run2Now.Add(-48*time.Hour)) || resFull.IncrementalSources != 0 {
+			t.Fatalf("expected --full-rescan to query full window, start=%v inc=%d", observedStarts[0], resFull.IncrementalSources)
+		}
+
+		// 5. Hard fetch failure must not return partial UpdatedCursors
+		failNext = true
+		if _, err := ReadSourcesWithOptions(context.Background(), ReadOptions{
+			Sources: []config.QueryLogSourceConfig{src},
+			Window:  48 * time.Hour,
+			Now:     run2Now,
+			Cursors: res2.UpdatedCursors,
+		}); err == nil {
+			t.Fatal("expected error when Loki fails")
+		}
+	})
+
+	t.Run("local rotated gzip and active JSONL skip unchanged old files on delta scan", func(t *testing.T) {
+		dir := t.TempDir()
+		oldGZ := filepath.Join(dir, "01-old.jsonl.gz")
+		activeLog := filepath.Join(dir, "02-active.jsonl")
+
+		gzFile, err := os.Create(oldGZ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := gzip.NewWriter(gzFile)
+		_, _ = gw.Write([]byte(`{"params":{"query":"old_rotated_m"},"httpRequest":{"clientIP":"10.0.0.1"},"ts":"2026-11-10T10:00:00Z"}` + "\n"))
+		_ = gw.Close()
+		_ = gzFile.Close()
+
+		line0 := `{"params":{"query":"day20_pre_overlap_m"},"httpRequest":{"clientIP":"10.0.0.1"},"ts":"2026-11-20T09:00:00Z"}` + "\n"
+		line1 := `{"params":{"query":"day20_m"},"httpRequest":{"clientIP":"10.0.0.1"},"ts":"2026-11-20T10:00:00Z"}` + "\n"
+		if err := os.WriteFile(activeLog, []byte(line0+line1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		run1Now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+		src := config.QueryLogSourceConfig{
+			Glob:          filepath.Join(dir, "*"),
+			CursorOverlap: config.Duration(15 * time.Minute),
+		}
+		res1, err := ReadSourcesWithOptions(context.Background(), ReadOptions{
+			Sources: []config.QueryLogSourceConfig{src},
+			Window:  30 * 24 * time.Hour,
+			Now:     run1Now,
+		})
+		if err != nil {
+			t.Fatalf("cold file scan failed: %v", err)
+		}
+		if res1.FilesScanned != 2 || res1.FilesSkipped != 0 || res1.APIUserCount != 3 {
+			t.Fatalf("unexpected cold file counts: scanned=%d skipped=%d api=%d", res1.FilesScanned, res1.FilesSkipped, res1.APIUserCount)
+		}
+
+		// Append new line to activeLog; 01-old.jsonl.gz stays untouched.
+		// line0 (09:00) is older than scanStart (09:45) and filtered out; line1 (10:00, inside overlap) + line2 (14:00) are read.
+		line2 := `{"params":{"query":"day20_new_m"},"httpRequest":{"clientIP":"10.0.0.1"},"ts":"2026-11-20T14:00:00Z"}` + "\n"
+		if err := os.WriteFile(activeLog, []byte(line0+line1+line2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		run2Now := time.Date(2026, 11, 20, 16, 0, 0, 0, time.UTC)
+		res2, err := ReadSourcesWithOptions(context.Background(), ReadOptions{
+			Sources: []config.QueryLogSourceConfig{src},
+			Window:  30 * 24 * time.Hour,
+			Now:     run2Now,
+			Cursors: res1.UpdatedCursors,
+		})
+		if err != nil {
+			t.Fatalf("delta file scan failed: %v", err)
+		}
+		if res2.FilesSkipped != 1 || res2.FilesScanned != 1 || res2.APIUserCount != 2 {
+			t.Fatalf("expected 1 skipped gz file and 2 entries (overlap+new), got skipped=%d scanned=%d api=%d",
+				res2.FilesSkipped, res2.FilesScanned, res2.APIUserCount)
+		}
+		gotMetrics := map[string]bool{}
+		for _, r := range res2.Refs {
+			gotMetrics[r.MetricName] = true
+		}
+		if gotMetrics["old_rotated_m"] || gotMetrics["day20_pre_overlap_m"] || !gotMetrics["day20_m"] || !gotMetrics["day20_new_m"] {
+			t.Fatalf("unexpected metrics in delta scan: %+v", gotMetrics)
+		}
+		if wantSpan := run2Now.Sub(time.Date(2026, 11, 20, 9, 45, 0, 0, time.UTC)); res2.RequestedWindow != wantSpan {
+			t.Fatalf("RequestedWindow = %v, want %v", res2.RequestedWindow, wantSpan)
+		}
+
+		// Verify cursor state survives JSON round-trip.
+		var cur *state.QueryLogCursor
+		for _, c := range res2.UpdatedCursors {
+			cur = c
+		}
+		if cur == nil || !cur.LastScannedAt.Equal(time.Date(2026, 11, 20, 14, 0, 0, 0, time.UTC)) {
+			t.Fatalf("unexpected updated file cursor: %+v", cur)
+		}
+	})
 }

@@ -2,11 +2,14 @@ package prometheus
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,6 +233,130 @@ func TestFetchHTTPLiveScaleHardeningAndAuth(t *testing.T) {
 		_, _, err := FetchHTTP(context.Background(), config.InventoryConfig{PrometheusURL: srv.URL}, 30*24*time.Hour, time.Now())
 		if err == nil || !strings.Contains(err.Error(), "401") {
 			t.Fatalf("expected 401 fail-closed error, got %v", err)
+		}
+	})
+}
+
+func TestFetchHTTPBatchSizeConcurrencyAndRateLimit(t *testing.T) {
+	t.Run("batchSize and bounded concurrency across batched count, labels, and EstimateCollapse", func(t *testing.T) {
+		var metricNames []string
+		for i := 0; i < 12; i++ {
+			metricNames = append(metricNames, fmt.Sprintf("m_%02d", i))
+		}
+
+		var inFlight atomic.Int32
+		var peakInFlight atomic.Int32
+		var countBatches atomic.Int32
+		var labelCalls atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cur := inFlight.Add(1)
+			for {
+				prev := peakInFlight.Load()
+				if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			defer inFlight.Add(-1)
+
+			switch r.URL.Path {
+			case "/api/v1/label/__name__/values":
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": metricNames})
+			case "/api/v1/metadata":
+				_, _ = w.Write([]byte(`{"status":"success","data":{}}`))
+			case "/api/v1/status/tsdb":
+				http.NotFound(w, r) // Force batched count by (__name__)
+			case "/api/v1/status/runtimeinfo":
+				_, _ = w.Write([]byte(`{"status":"success","data":{"storageRetention":"30d"}}`))
+			case "/api/v1/labels":
+				labelCalls.Add(1)
+				_, _ = w.Write([]byte(`{"status":"success","data":["__name__","a","b","c","d","e"]}`))
+			case "/api/v1/query":
+				q := r.URL.Query().Get("query")
+				if strings.HasPrefix(q, "count by (__name__)") {
+					countBatches.Add(1)
+					var results []map[string]any
+					for _, n := range metricNames {
+						if strings.Contains(q, n) {
+							results = append(results, map[string]any{
+								"metric": map[string]string{"__name__": n},
+								"value":  []any{1, "100"},
+							})
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"status": "success",
+						"data":   map[string]any{"result": results},
+					})
+					return
+				}
+				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"value":[1,"50"]}]}}`))
+			}
+		}))
+		defer srv.Close()
+
+		cfg := config.InventoryConfig{
+			PrometheusURL:        srv.URL,
+			QueryConcurrency:     2,
+			SeriesCountBatchSize: 4,
+			MaxCollapseFamilies:  6,
+		}
+		snap, eval, err := FetchHTTP(context.Background(), cfg, 30*24*time.Hour, time.Now())
+		if err != nil {
+			t.Fatalf("FetchHTTP failed: %v", err)
+		}
+		if countBatches.Load() != 3 {
+			t.Fatalf("expected 3 count batches (12 / 4), got %d", countBatches.Load())
+		}
+		if labelCalls.Load() != 6 {
+			t.Fatalf("expected 6 /api/v1/labels calls, got %d", labelCalls.Load())
+		}
+		if len(snap.SeriesCounts) != 12 {
+			t.Fatalf("expected all 12 series counts populated, got %d", len(snap.SeriesCounts))
+		}
+		if peak := peakInFlight.Load(); peak > 2 {
+			t.Fatalf("peak concurrency exceeded 2: %d", peak)
+		}
+
+		// EstimateCollapse also honors concurrency <= 2 and deterministic label ordering.
+		peakInFlight.Store(0)
+		_, singles, err := eval.EstimateCollapse(context.Background(), "m_00", []string{"z", "a", "m", "b", "c"}, 100)
+		if err != nil {
+			t.Fatalf("EstimateCollapse failed: %v", err)
+		}
+		if len(singles) != 5 {
+			t.Fatalf("expected 5 single-label collapse estimates, got %d", len(singles))
+		}
+		if peak := peakInFlight.Load(); peak > 2 {
+			t.Fatalf("EstimateCollapse concurrency exceeded 2: %d", peak)
+		}
+		wantOrder := []string{"a", "b", "c", "m", "z"}
+		for i, w := range wantOrder {
+			if len(singles[i].DroppedLabels) != 1 || singles[i].DroppedLabels[0] != w {
+				t.Fatalf("singles[%d] = %v, want [%s]", i, singles[i].DroppedLabels, w)
+			}
+		}
+	})
+
+	t.Run("rate limiter throttles requests and respects context cancellation", func(t *testing.T) {
+		rl := newRateLimiter(20) // 50ms interval
+		start := time.Now()
+		for i := 0; i < 3; i++ {
+			if err := rl.Wait(context.Background()); err != nil {
+				t.Fatalf("Wait %d failed: %v", i, err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed < 80*time.Millisecond {
+			t.Fatalf("expected >=80ms for 3 requests at 20 rps, got %v", elapsed)
+		}
+
+		slow := newRateLimiter(0.5) // 2s interval
+		_ = slow.Wait(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := slow.Wait(ctx); err == nil {
+			t.Fatal("expected rate limiter Wait to fail on cancelled context")
 		}
 	})
 }

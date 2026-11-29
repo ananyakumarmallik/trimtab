@@ -1,0 +1,54 @@
+# E2E override targeting OpenTelemetry Collector (`filter/trimtab` --config overlay)
+config:
+  name: trimtab-e2e-otel
+  statePath: /var/lib/trimtab/.trimtab-state.json
+
+  inventory:
+    prometheusURL: http://mimir.monitoring.svc.cluster.local:8080/prometheus
+    tenantID: e2e
+    tsdbLimit: 10000
+    probeFirstSeen: false
+    timeout: 30s
+    enableCollapseQueries: true
+    maxCollapseFamilies: 50
+    namingMode: prometheus_receiver
+
+  usage:
+    queryLogs:
+      - loki:
+          url: http://loki.monitoring.svc.cluster.local:3100
+          query: '{namespace="monitoring", component="query-frontend"}'
+          window: 20m
+          chunkSize: 1h
+          limit: 5000
+          maxPagesPerChunk: 50
+          timeout: 30s
+    grafana:
+      url: http://grafana.monitoring.svc.cluster.local:80
+      alertAPI: provisioning
+      enableManagedAlerts: true
+      timeout: 30s
+      auth:
+        bearerTokenEnv: GRAFANA_API_KEY
+    rulers:
+      - type: mimir
+        url: http://mimir.monitoring.svc.cluster.local:8080
+        tenantID: e2e
+        timeout: 30s
+
+  policy:
+    minObservationWindow: 20m
+    soakWindow: 5m
+    soakStartMode: observed
+    maxDropPercentPerTranche: 15
+    maxTotalDroppablePercent: 80
+    excludeSources:
+      - type: dashboard_uid
+        value: e2e-cardinality-explorer
+      - type: query_caller
+        value: explorer
+
+  synthesizer:
+    target: otel
+    outputPath: /var/lib/trimtab/trimtab-rules.yaml
+    alloy: null

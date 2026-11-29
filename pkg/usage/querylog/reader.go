@@ -16,6 +16,7 @@ import (
 
 	"trimtab.io/trimtab/pkg/config"
 	"trimtab.io/trimtab/pkg/metrics"
+	"trimtab.io/trimtab/pkg/state"
 	"trimtab.io/trimtab/pkg/usage/promql"
 )
 
@@ -48,19 +49,22 @@ type entryDedupKey struct {
 
 // Result holds all parsed and classified query-log entries plus coverage metrics.
 type Result struct {
-	Configured        bool
-	RequestedWindow   time.Duration
-	Entries           []QueryLogEntry
-	Refs              []metrics.UsageRef
-	EarliestTimestamp time.Time
-	LatestTimestamp   time.Time
-	ObservedDates     map[string]int
-	TotalEntries      int
-	APIUserCount      int
-	RuleEvalCount     int
-	ExcludedCount     int
-	FilesScanned      int
-	Warnings          []string
+	Configured         bool
+	RequestedWindow    time.Duration
+	Entries            []QueryLogEntry
+	Refs               []metrics.UsageRef
+	EarliestTimestamp  time.Time
+	LatestTimestamp    time.Time
+	ObservedDates      map[string]int
+	TotalEntries       int
+	APIUserCount       int
+	RuleEvalCount      int
+	ExcludedCount      int
+	FilesScanned       int
+	FilesSkipped       int
+	IncrementalSources int
+	UpdatedCursors     map[string]*state.QueryLogCursor
+	Warnings           []string
 
 	dedupIndex      map[entryDedupKey]int
 	dedupRefIndices map[entryDedupKey][]int
@@ -139,35 +143,140 @@ func (m *excludeMatcher) isExcluded(caller, userAgent, dashboardUID, path, query
 
 // ReadSources loads all configured query-log sources (local globs/dirs and Loki).
 func ReadSources(ctx context.Context, sources []config.QueryLogSourceConfig, excludes []config.ExcludeSource, window time.Duration, now time.Time) (*Result, error) {
+	return ReadSourcesWithOptions(ctx, ReadOptions{
+		Sources:  sources,
+		Excludes: excludes,
+		Window:   window,
+		Now:      now,
+	})
+}
+
+// ReadSourcesWithOptions loads configured query-log sources using persisted incremental cursors when available.
+func ReadSourcesWithOptions(ctx context.Context, opts ReadOptions) (*Result, error) {
 	res := &Result{
-		ObservedDates: make(map[string]int),
+		ObservedDates:  make(map[string]int),
+		UpdatedCursors: make(map[string]*state.QueryLogCursor),
 	}
-	if len(sources) == 0 {
+	if len(opts.Sources) == 0 {
 		return res, nil
 	}
+	now := opts.Now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	res.Configured = true
-	matcher := newExcludeMatcher(excludes)
+	matcher := newExcludeMatcher(opts.Excludes)
 	parseCache := make(map[string]*promql.ExtractResult)
 
-	for _, src := range sources {
+	for idx, src := range opts.Sources {
 		if src.Loki != nil && src.Loki.URL != "" {
-			if err := readLokiSource(ctx, src.Loki, matcher, parseCache, window, now, res); err != nil {
+			if err := readLokiSource(ctx, idx, src, src.Loki, matcher, parseCache, opts.Window, now, opts.Cursors, opts.FullRescan, res); err != nil {
 				return nil, err
 			}
 		}
 		if src.Glob != "" {
-			files, err := expandQueryLogFiles(src.Glob)
-			if err != nil {
+			if err := readFileSource(idx, src, matcher, parseCache, opts.Window, now, opts.Cursors, opts.FullRescan, res); err != nil {
 				return nil, err
-			}
-			for _, f := range files {
-				if err := readQueryLogFile(f, src.Format, matcher, parseCache, res); err != nil {
-					return nil, err
-				}
 			}
 		}
 	}
 	return res, nil
+}
+
+func readFileSource(
+	idx int,
+	src config.QueryLogSourceConfig,
+	matcher *excludeMatcher,
+	cache map[string]*promql.ExtractResult,
+	window time.Duration,
+	now time.Time,
+	cursors map[string]*state.QueryLogCursor,
+	fullRescan bool,
+	res *Result,
+) error {
+	files, err := expandQueryLogFiles(src.Glob)
+	if err != nil {
+		return err
+	}
+
+	key := fileSourceKey(idx, src)
+	fp := fileFingerprint(src)
+	var prev *state.QueryLogCursor
+	if cursors != nil {
+		prev = cursors[key]
+	}
+	overlap := effectiveCursorOverlap(src.CursorOverlap.Duration(), window)
+	scanStart, incremental, resetReason := resolveIncrementalWindow(prev, fp, time.Time{}, now, overlap, fullRescan, src.DisableIncremental)
+	if resetReason != "" {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("querylog %s: resetting incremental cursor (%s); running full scan", key, resetReason))
+	}
+
+	var prevFiles map[string]state.QueryLogFileCursor
+	if incremental && prev != nil {
+		prevFiles = prev.Files
+	}
+	nextFiles := make(map[string]state.QueryLogFileCursor, len(files))
+	var srcMaxTS time.Time
+
+	for _, f := range files {
+		info, statErr := os.Stat(f)
+		if statErr == nil && incremental && prevFiles != nil {
+			if prevFC, ok := prevFiles[f]; ok &&
+				info.Size() == prevFC.Size &&
+				info.ModTime().UTC().Equal(prevFC.ModTime.UTC()) &&
+				!prevFC.MaxTimestamp.IsZero() &&
+				prevFC.MaxTimestamp.Before(scanStart) {
+				res.FilesSkipped++
+				nextFiles[f] = prevFC
+				if prevFC.MaxTimestamp.After(srcMaxTS) {
+					srcMaxTS = prevFC.MaxTimestamp
+				}
+				continue
+			}
+		}
+
+		fileMaxTS, err := readQueryLogFile(f, src.Format, scanStart, matcher, cache, res)
+		if err != nil {
+			return err
+		}
+		if statErr == nil {
+			nextFiles[f] = state.QueryLogFileCursor{
+				Size:         info.Size(),
+				ModTime:      info.ModTime().UTC(),
+				MaxTimestamp: fileMaxTS,
+			}
+		}
+		if fileMaxTS.After(srcMaxTS) {
+			srcMaxTS = fileMaxTS
+		}
+	}
+
+	if incremental {
+		res.IncrementalSources++
+		if span := now.Sub(scanStart); span > 0 && span > res.RequestedWindow {
+			res.RequestedWindow = span
+		}
+	}
+
+	if !src.DisableIncremental {
+		lastScanned := srcMaxTS
+		if !now.IsZero() && lastScanned.After(now) {
+			lastScanned = now
+		}
+		if lastScanned.IsZero() && incremental && prev != nil {
+			lastScanned = prev.LastScannedAt
+		}
+		if !lastScanned.IsZero() {
+			res.UpdatedCursors[key] = &state.QueryLogCursor{
+				SourceKey:     key,
+				Fingerprint:   fp,
+				LastScannedAt: lastScanned,
+				UpdatedAt:     now,
+				Files:         nextFiles,
+			}
+		}
+	}
+	return nil
 }
 
 func expandQueryLogFiles(pattern string) ([]string, error) {
@@ -203,10 +312,11 @@ func expandQueryLogFiles(pattern string) ([]string, error) {
 	return matches, nil
 }
 
-func readQueryLogFile(path, format string, matcher *excludeMatcher, cache map[string]*promql.ExtractResult, res *Result) error {
+func readQueryLogFile(path, format string, minTS time.Time, matcher *excludeMatcher, cache map[string]*promql.ExtractResult, res *Result) (time.Time, error) {
+	var fileMaxTS time.Time
 	f, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("open query log %s: %w", path, err)
+		return fileMaxTS, fmt.Errorf("open query log %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -214,7 +324,7 @@ func readQueryLogFile(path, format string, matcher *excludeMatcher, cache map[st
 	if strings.HasSuffix(strings.ToLower(path), ".gz") {
 		gz, err := gzip.NewReader(f)
 		if err != nil {
-			return fmt.Errorf("gunzip query log %s: %w", path, err)
+			return fileMaxTS, fmt.Errorf("gunzip query log %s: %w", path, err)
 		}
 		defer func() { _ = gz.Close() }()
 		r = gz
@@ -229,9 +339,9 @@ func readQueryLogFile(path, format string, matcher *excludeMatcher, cache map[st
 		b, err := br.ReadByte()
 		if err != nil {
 			if err == io.EOF {
-				return nil
+				return fileMaxTS, nil
 			}
-			return fmt.Errorf("read query log %s: %w", path, err)
+			return fileMaxTS, fmt.Errorf("read query log %s: %w", path, err)
 		}
 		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
 			firstByte = b
@@ -243,16 +353,16 @@ func readQueryLogFile(path, format string, matcher *excludeMatcher, cache map[st
 	if firstByte == '[' {
 		data, err := io.ReadAll(br)
 		if err != nil {
-			return fmt.Errorf("read JSON array query log %s: %w", path, err)
+			return fileMaxTS, fmt.Errorf("read JSON array query log %s: %w", path, err)
 		}
 		var rows []json.RawMessage
 		if err := json.Unmarshal(data, &rows); err != nil {
-			return fmt.Errorf("parse JSON array query log %s: %w", path, err)
+			return fileMaxTS, fmt.Errorf("parse JSON array query log %s: %w", path, err)
 		}
 		for _, raw := range rows {
-			ingestJSONLine(raw, format, path, time.Time{}, matcher, cache, res)
+			ingestJSONLine(raw, format, path, time.Time{}, minTS, &fileMaxTS, matcher, cache, res)
 		}
-		return nil
+		return fileMaxTS, nil
 	}
 
 	scanner := bufio.NewScanner(br)
@@ -262,12 +372,12 @@ func readQueryLogFile(path, format string, matcher *excludeMatcher, cache map[st
 		if line == "" {
 			continue
 		}
-		ingestJSONLine([]byte(line), format, path, time.Time{}, matcher, cache, res)
+		ingestJSONLine([]byte(line), format, path, time.Time{}, minTS, &fileMaxTS, matcher, cache, res)
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scan query log %s: %w", path, err)
+		return fileMaxTS, fmt.Errorf("scan query log %s: %w", path, err)
 	}
-	return nil
+	return fileMaxTS, nil
 }
 
 // rawQueryLogLine supports both Prometheus query_log_file JSONL and prom-analytics-proxy export schemas.
@@ -306,7 +416,7 @@ type rawQueryLogLine struct {
 	Origin             string         `json:"origin"`
 }
 
-func ingestJSONLine(raw []byte, format, sourceFile string, fallbackTS time.Time, matcher *excludeMatcher, cache map[string]*promql.ExtractResult, res *Result) {
+func ingestJSONLine(raw []byte, format, sourceFile string, fallbackTS, minTS time.Time, maxTS *time.Time, matcher *excludeMatcher, cache map[string]*promql.ExtractResult, res *Result) {
 	var row rawQueryLogLine
 	if err := json.Unmarshal(raw, &row); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("querylog %s: skipped malformed JSON line", filepath.Base(sourceFile)))
@@ -334,6 +444,12 @@ func ingestJSONLine(raw []byte, format, sourceFile string, fallbackTS time.Time,
 	}
 	if ts.IsZero() && !fallbackTS.IsZero() {
 		ts = fallbackTS.UTC()
+	}
+	if maxTS != nil && !ts.IsZero() && ts.After(*maxTS) {
+		*maxTS = ts
+	}
+	if !minTS.IsZero() && !ts.IsZero() && ts.Before(minTS) {
+		return
 	}
 
 	caller := row.Caller

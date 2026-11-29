@@ -7,7 +7,7 @@ Trimtab has been deployed as a read-only observation CronJob ({{ include "trimta
    kubectl create job --from=cronjob/{{ include "trimtab.fullname" . }} {{ include "trimtab.fullname" . }}-doctor -n {{ .Release.Namespace }}
 {{- end }}
 
-2. Trigger an immediate observation audit without waiting for the schedule ({{ .Values.cronjob.schedule }}):
+2. Trigger an immediate observation audit (and bind WaitForFirstConsumer PVCs) without waiting for the schedule ({{ .Values.cronjob.schedule }}):
    kubectl create job --from=cronjob/{{ include "trimtab.fullname" . }} {{ include "trimtab.fullname" . }}-manual -n {{ .Release.Namespace }}
    kubectl logs -n {{ .Release.Namespace }} -l job-name={{ include "trimtab.fullname" . }}-manual --tail=200
 
@@ -24,8 +24,9 @@ Trimtab has been deployed as a read-only observation CronJob ({{ include "trimta
    - Set `--set cronjob.reportFormat=html --set cronjob.reportOut={{ .Values.persistence.mountPath }}/report.html` to save a standalone HTML report.
 {{- end }}
 
-4. Safety notice:
+4. Safety notice & Day-2 workflow:
    The scheduled CronJob only runs `trimtab analyze`. It records metric observations
-   into the State Ledger ({{ .Values.config.statePath }}) and never automatically activates
-   drop rules. Use `trimtab synth --preview-next` / `--activate` after the observation
-   window passes.
+   and incremental query-log cursors into the State Ledger ({{ .Values.config.statePath }})
+   and never automatically activates drop rules. See charts/trimtab/README.md for
+   one-shot RWO Job commands (`--preview-next`, `--activate`, `--confirm-tranche`,
+   `--resolve-regret`, `--full-rescan`).

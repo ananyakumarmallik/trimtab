@@ -19,12 +19,16 @@ import (
 type rawRelabelRule struct {
 	SourceLabels []string `yaml:"source_labels"`
 	Regex        string   `yaml:"regex"`
+	TargetLabel  string   `yaml:"target_label"`
+	Replacement  string   `yaml:"replacement"`
 	Action       string   `yaml:"action"`
 }
 
 type rawOperatorRelabelRule struct {
 	SourceLabels []string `yaml:"sourceLabels"`
 	Regex        string   `yaml:"regex"`
+	TargetLabel  string   `yaml:"targetLabel"`
+	Replacement  string   `yaml:"replacement"`
 	Action       string   `yaml:"action"`
 }
 
@@ -43,6 +47,12 @@ func toPromRelabelConfigs(t *testing.T, rules []rawRelabelRule) []*relabel.Confi
 		cfg := relabel.DefaultRelabelConfig
 		cfg.SourceLabels = srcLabels
 		cfg.Regex = re
+		if r.TargetLabel != "" {
+			cfg.TargetLabel = r.TargetLabel
+		}
+		if r.Replacement != "" {
+			cfg.Replacement = r.Replacement
+		}
 		cfg.Action = relabel.Action(r.Action)
 		if err := cfg.Validate(model.UTF8Validation); err != nil {
 			t.Fatalf("validate relabel config (%+v): %v", r, err)
@@ -432,6 +442,191 @@ func TestSynthesizePromRW_PassThroughAllModesAndErrors(t *testing.T) {
 	}).Synthesize(noopReport); err == nil {
 		t.Fatal("expected error for invalid OperatorKind")
 	}
+}
+
+func TestSynthesizePromRW_QuarantineGoldenAndExecution(t *testing.T) {
+	auditTime := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
+	normalReport := &metrics.AuditReport{
+		GeneratedAt: auditTime,
+		Summary: metrics.AuditSummary{
+			ActiveTranche:      1,
+			TotalTranches:      4,
+			SynthesizedPercent: 14.8,
+		},
+		Safety: metrics.SafetyGateStatus{
+			QueryLogCoveredDays: 30,
+			RequiredWindowDays:  30,
+		},
+		ActiveDrops: []metrics.Recommendation{
+			{
+				FamilyName: "checkout_legacy_cart_gauge",
+				MetricType: metrics.MetricTypeGauge,
+				Action:     metrics.ActionDropFamily,
+				Series:     42800,
+			},
+			{
+				FamilyName: "orders_deprecated_latency_seconds",
+				MetricType: metrics.MetricTypeHistogram,
+				Action:     metrics.ActionDropFamily,
+				Series:     15068,
+			},
+		},
+	}
+
+	t.Run("remote_write quarantine golden & relabel execution", func(t *testing.T) {
+		syn := New(Options{
+			Mode:            ModeRemoteWrite,
+			ActionMode:      "quarantine",
+			RemoteWriteName: "prod-saas",
+			RemoteWriteURL:  "https://saas.example.com/api/v1/write",
+			QuarantineURL:   "http://quarantine-vm.monitoring.svc:8428/api/v1/write",
+		})
+		art, err := syn.Synthesize(normalReport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertGolden(t, "quarantine_remote_write.promrw.yaml.golden", art.Content)
+
+		var doc struct {
+			RemoteWrite []struct {
+				Name                string           `yaml:"name"`
+				URL                 string           `yaml:"url"`
+				WriteRelabelConfigs []rawRelabelRule `yaml:"write_relabel_configs"`
+			} `yaml:"remote_write"`
+		}
+		if err := yaml.Unmarshal([]byte(art.Content), &doc); err != nil {
+			t.Fatalf("unmarshal quarantine remote_write YAML: %v", err)
+		}
+		if len(doc.RemoteWrite) != 2 || doc.RemoteWrite[1].Name != "trimtab-quarantine" {
+			t.Fatalf("expected 2 remote_write entries with quarantine sink, got %+v", doc.RemoteWrite)
+		}
+		primaryCfgs := toPromRelabelConfigs(t, doc.RemoteWrite[0].WriteRelabelConfigs)
+		quarantineCfgs := toPromRelabelConfigs(t, doc.RemoteWrite[1].WriteRelabelConfigs)
+
+		// Primary drops candidates, keeps live
+		assertKeep(t, primaryCfgs, "checkout_legacy_cart_gauge", false)
+		assertKeep(t, primaryCfgs, "orders_deprecated_latency_seconds_bucket", false)
+		assertKeep(t, primaryCfgs, "up", true)
+
+		// Quarantine keeps candidates, drops live
+		assertKeep(t, quarantineCfgs, "checkout_legacy_cart_gauge", true)
+		assertKeep(t, quarantineCfgs, "orders_deprecated_latency_seconds_bucket", true)
+		assertKeep(t, quarantineCfgs, "up", false)
+	})
+
+	t.Run("quarantine noop golden & execution", func(t *testing.T) {
+		noopReport := &metrics.AuditReport{
+			GeneratedAt: auditTime,
+			Safety: metrics.SafetyGateStatus{
+				ReportOnly:          true,
+				QueryLogCoveredDays: 3,
+				RequiredWindowDays:  30,
+			},
+		}
+		syn := New(Options{
+			Mode:            ModeRemoteWrite,
+			ActionMode:      "quarantine",
+			RemoteWriteName: "prod-saas",
+			RemoteWriteURL:  "https://saas.example.com/api/v1/write",
+			QuarantineURL:   "http://quarantine-vm.monitoring.svc:8428/api/v1/write",
+		})
+		art, err := syn.Synthesize(noopReport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertGolden(t, "quarantine_noop.promrw.yaml.golden", art.Content)
+
+		var doc struct {
+			RemoteWrite []struct {
+				WriteRelabelConfigs []rawRelabelRule `yaml:"write_relabel_configs"`
+			} `yaml:"remote_write"`
+		}
+		if err := yaml.Unmarshal([]byte(art.Content), &doc); err != nil {
+			t.Fatal(err)
+		}
+		primaryCfgs := toPromRelabelConfigs(t, doc.RemoteWrite[0].WriteRelabelConfigs)
+		quarantineCfgs := toPromRelabelConfigs(t, doc.RemoteWrite[1].WriteRelabelConfigs)
+		assertKeep(t, primaryCfgs, "up", true)
+		assertKeep(t, quarantineCfgs, "up", false)
+	})
+
+	t.Run("operator_patch quarantine golden", func(t *testing.T) {
+		syn := New(Options{
+			Mode:              ModePrometheusOperatorPatch,
+			ActionMode:        "quarantine",
+			RemoteWriteName:   "prod-saas",
+			RemoteWriteURL:    "https://saas.example.com/api/v1/write",
+			QuarantineURL:     "http://quarantine-vm.monitoring.svc:8428/api/v1/write",
+			OperatorKind:      "Prometheus",
+			OperatorName:      "k8s",
+			OperatorNamespace: "monitoring",
+		})
+		art, err := syn.Synthesize(normalReport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertGolden(t, "quarantine_operator_patch.promrw.yaml.golden", art.Content)
+	})
+
+	t.Run("multi-chunk (85 families) quarantine relabel execution", func(t *testing.T) {
+		var drops85 []metrics.Recommendation
+		for i := range 85 {
+			drops85 = append(drops85, metrics.Recommendation{
+				FamilyName: fmt.Sprintf("unused_metric_%03d", i),
+				MetricType: metrics.MetricTypeCounter,
+				Action:     metrics.ActionDropFamily,
+				Series:     100 - i,
+			})
+		}
+		syn := New(Options{
+			Mode:            ModeRemoteWrite,
+			ActionMode:      "quarantine",
+			RemoteWriteName: "prod-saas",
+			RemoteWriteURL:  "https://saas.example.com/api/v1/write",
+			QuarantineURL:   "http://quarantine-vm.monitoring.svc:8428/api/v1/write",
+		})
+		art, err := syn.Synthesize(&metrics.AuditReport{
+			GeneratedAt: auditTime,
+			Summary:     metrics.AuditSummary{ActiveTranche: 1, TotalTranches: 1, SynthesizedPercent: 5.0},
+			Safety:      metrics.SafetyGateStatus{QueryLogCoveredDays: 30, RequiredWindowDays: 30},
+			ActiveDrops: drops85,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			RemoteWrite []struct {
+				WriteRelabelConfigs []rawRelabelRule `yaml:"write_relabel_configs"`
+			} `yaml:"remote_write"`
+		}
+		if err := yaml.Unmarshal([]byte(art.Content), &doc); err != nil {
+			t.Fatal(err)
+		}
+		primaryCfgs := toPromRelabelConfigs(t, doc.RemoteWrite[0].WriteRelabelConfigs)
+		quarantineCfgs := toPromRelabelConfigs(t, doc.RemoteWrite[1].WriteRelabelConfigs)
+		for i := range 85 {
+			name := fmt.Sprintf("unused_metric_%03d", i)
+			assertKeep(t, primaryCfgs, name, false)
+			assertKeep(t, quarantineCfgs, name, true)
+		}
+		assertKeep(t, primaryCfgs, "unrelated_live_metric", true)
+		assertKeep(t, quarantineCfgs, "unrelated_live_metric", false)
+	})
+
+	t.Run("relabel_configs quarantine emits two YAML documents", func(t *testing.T) {
+		syn := New(Options{Mode: ModeRelabelConfigs, ActionMode: "quarantine"})
+		art, err := syn.Synthesize(normalReport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs := strings.Split(art.Content, "\n---\n")
+		if len(docs) != 2 {
+			t.Fatalf("expected 2 YAML docs in relabel_configs quarantine mode, got %d", len(docs))
+		}
+		if !strings.Contains(docs[0], "action: drop") || !strings.Contains(docs[1], "action: keep") {
+			t.Fatalf("expected drop in doc 0 and keep in doc 1:\n%s", art.Content)
+		}
+	})
 }
 
 func assertGolden(t *testing.T, name, got string) {

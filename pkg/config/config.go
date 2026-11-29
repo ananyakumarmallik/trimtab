@@ -271,6 +271,9 @@ type InventoryConfig struct {
 	ProbeFirstSeen        bool              `yaml:"probeFirstSeen,omitempty" json:"probeFirstSeen,omitempty"`
 	FixturePath           string            `yaml:"fixturePath" json:"fixturePath"`
 	Timeout               Duration          `yaml:"timeout" json:"timeout"`
+	QueryConcurrency      int               `yaml:"queryConcurrency,omitempty" json:"queryConcurrency,omitempty"`
+	SeriesCountBatchSize  int               `yaml:"seriesCountBatchSize,omitempty" json:"seriesCountBatchSize,omitempty"`
+	QueryRateLimit        float64           `yaml:"queryRateLimit,omitempty" json:"queryRateLimit,omitempty"`
 	EnableCollapseQueries *bool             `yaml:"enableCollapseQueries" json:"enableCollapseQueries"`
 	MaxCollapseFamilies   int               `yaml:"maxCollapseFamilies" json:"maxCollapseFamilies"`
 	// NamingMode documents how metric names enter the pipeline:
@@ -384,9 +387,11 @@ func (c *K8sConsumersConfig) FlaggerEnabled() bool {
 }
 
 type QueryLogSourceConfig struct {
-	Glob   string              `yaml:"glob" json:"glob"`
-	Format string              `yaml:"format" json:"format"` // "auto" (default), "prometheus", "prom-analytics-proxy"
-	Loki   *LokiQueryLogConfig `yaml:"loki" json:"loki"`
+	Glob               string              `yaml:"glob" json:"glob"`
+	Format             string              `yaml:"format" json:"format"` // "auto" (default), "prometheus", "prom-analytics-proxy"
+	CursorOverlap      Duration            `yaml:"cursorOverlap,omitempty" json:"cursorOverlap,omitempty"`
+	DisableIncremental bool                `yaml:"disableIncremental,omitempty" json:"disableIncremental,omitempty"`
+	Loki               *LokiQueryLogConfig `yaml:"loki" json:"loki"`
 }
 
 type LokiQueryLogConfig struct {
@@ -438,6 +443,12 @@ func (g *GrafanaConfig) ManagedAlertsEnabled() bool {
 	return *g.EnableManagedAlerts
 }
 
+// ValidStaticOnlyCategories returns the 5 static consumer categories required
+// (or explicitly attested via policy.staticOnlyAcknowledgeUnused) for pure-SaaS static-only mode (P2.6b).
+func ValidStaticOnlyCategories() []string {
+	return []string{"dashboards", "rules", "k8s_consumers", "alertmanager", "slo"}
+}
+
 type PolicyConfig struct {
 	MinObservationWindow                  Duration        `yaml:"minObservationWindow" json:"minObservationWindow"`
 	SoakWindow                            Duration        `yaml:"soakWindow" json:"soakWindow"`
@@ -454,6 +465,9 @@ type PolicyConfig struct {
 	DisableDefaultNeverDrop               bool            `yaml:"disableDefaultNeverDrop" json:"disableDefaultNeverDrop"`
 	ExcludeSources                        []ExcludeSource `yaml:"excludeSources" json:"excludeSources"`
 	ExcludeRegretCallers                  []string        `yaml:"excludeRegretCallers" json:"excludeRegretCallers"`
+	AllowStaticOnlyDrops                  bool            `yaml:"allowStaticOnlyDrops,omitempty" json:"allowStaticOnlyDrops,omitempty"`
+	StaticOnlyAcknowledgeUnused           []string        `yaml:"staticOnlyAcknowledgeUnused,omitempty" json:"staticOnlyAcknowledgeUnused,omitempty"`
+	StaticOnlyMaxDropPercentPerTranche    float64         `yaml:"staticOnlyMaxDropPercentPerTranche,omitempty" json:"staticOnlyMaxDropPercentPerTranche,omitempty"`
 }
 
 type ExcludeSource struct {
@@ -465,9 +479,16 @@ type ExcludeSource struct {
 
 type SynthesizerConfig struct {
 	Target     string        `yaml:"target" json:"target"`         // "alloy" (default), "otel", or "promrw"
+	ActionMode string        `yaml:"actionMode,omitempty" json:"actionMode,omitempty"` // "drop" (default) or "quarantine"
 	OutputPath string        `yaml:"outputPath" json:"outputPath"` // optional output path
 	Alloy      *AlloyConfig  `yaml:"alloy,omitempty" json:"alloy,omitempty"`
+	OTel       *OTelConfig   `yaml:"otel,omitempty" json:"otel,omitempty"`
 	PromRW     *PromRWConfig `yaml:"promRW,omitempty" json:"promRW,omitempty"`
+}
+
+// OTelConfig configures OpenTelemetry Collector filter/quarantine rule synthesis.
+type OTelConfig struct {
+	QuarantineFilterName string `yaml:"quarantineFilterName,omitempty" json:"quarantineFilterName,omitempty"` // default "filter/trimtab_quarantine"
 }
 
 // AlloyConfig configures Grafana Alloy rule synthesis modes.
@@ -484,6 +505,8 @@ type PromRWConfig struct {
 	Mode              string `yaml:"mode,omitempty" json:"mode,omitempty"`                           // "relabel_configs" (default), "remote_write", or "prometheus_operator_patch"
 	RemoteWriteName   string `yaml:"remoteWriteName,omitempty" json:"remoteWriteName,omitempty"`     // optional remote_write[].name
 	RemoteWriteURL    string `yaml:"remoteWriteURL,omitempty" json:"remoteWriteURL,omitempty"`       // optional remote_write[].url (required for prometheus_operator_patch)
+	QuarantineName    string `yaml:"quarantineName,omitempty" json:"quarantineName,omitempty"`       // optional quarantine remote_write[].name (default "trimtab-quarantine")
+	QuarantineURL     string `yaml:"quarantineURL,omitempty" json:"quarantineURL,omitempty"`         // quarantine remote_write[].url (required for remote_write / operator patch in quarantine mode)
 	OperatorKind      string `yaml:"operatorKind,omitempty" json:"operatorKind,omitempty"`           // "Prometheus" (default) or "PrometheusAgent"
 	OperatorName      string `yaml:"operatorName,omitempty" json:"operatorName,omitempty"`           // metadata.name (default "prometheus")
 	OperatorNamespace string `yaml:"operatorNamespace,omitempty" json:"operatorNamespace,omitempty"` // optional metadata.namespace
@@ -526,10 +549,12 @@ func DefaultConfig() *Config {
 		Name:      "default",
 		StatePath: ".trimtab-state.json",
 		Inventory: InventoryConfig{
-			Timeout:             Duration(30 * time.Second),
-			MaxCollapseFamilies: 25,
-			TSDBLimit:           10000,
-			NamingMode:          "prometheus_receiver",
+			Timeout:              Duration(30 * time.Second),
+			MaxCollapseFamilies:  25,
+			TSDBLimit:            10000,
+			QueryConcurrency:     4,
+			SeriesCountBatchSize: 50,
+			NamingMode:           "prometheus_receiver",
 		},
 		Policy: PolicyConfig{
 			MinObservationWindow:                  Duration(30 * 24 * time.Hour),
@@ -542,9 +567,11 @@ func DefaultConfig() *Config {
 			QueryLogBaselineDriftThresholdPercent: 50.0,
 			WildcardThresholdPercent:              50.0,
 			RegretThreshold:                       1,
+			StaticOnlyMaxDropPercentPerTranche:    5.0,
 		},
 		Synthesizer: SynthesizerConfig{
-			Target: "alloy",
+			Target:     "alloy",
+			ActionMode: "drop",
 		},
 	}
 }
@@ -566,6 +593,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Inventory.TSDBLimit <= 0 {
 		c.Inventory.TSDBLimit = def.Inventory.TSDBLimit
+	}
+	if c.Inventory.QueryConcurrency <= 0 {
+		c.Inventory.QueryConcurrency = def.Inventory.QueryConcurrency
+	}
+	if c.Inventory.SeriesCountBatchSize <= 0 {
+		c.Inventory.SeriesCountBatchSize = def.Inventory.SeriesCountBatchSize
 	}
 	if c.Inventory.NamingMode == "" {
 		c.Inventory.NamingMode = def.Inventory.NamingMode
@@ -597,8 +630,17 @@ func (c *Config) ApplyDefaults() {
 	if c.Policy.RegretThreshold <= 0 {
 		c.Policy.RegretThreshold = def.Policy.RegretThreshold
 	}
+	if c.Policy.StaticOnlyMaxDropPercentPerTranche == 0 {
+		c.Policy.StaticOnlyMaxDropPercentPerTranche = def.Policy.StaticOnlyMaxDropPercentPerTranche
+	}
 	if c.Synthesizer.Target == "" {
 		c.Synthesizer.Target = def.Synthesizer.Target
+	}
+	if c.Synthesizer.ActionMode == "" {
+		c.Synthesizer.ActionMode = def.Synthesizer.ActionMode
+	}
+	if c.Synthesizer.OTel != nil && c.Synthesizer.OTel.QuarantineFilterName == "" {
+		c.Synthesizer.OTel.QuarantineFilterName = "filter/trimtab_quarantine"
 	}
 	if c.Synthesizer.Alloy != nil {
 		if c.Synthesizer.Alloy.Mode == "" {
@@ -626,6 +668,9 @@ func (c *Config) ApplyDefaults() {
 		}
 		if c.Synthesizer.PromRW.MaxTermsPerRule == 0 {
 			c.Synthesizer.PromRW.MaxTermsPerRule = 40
+		}
+		if strings.EqualFold(strings.TrimSpace(c.Synthesizer.ActionMode), "quarantine") && c.Synthesizer.PromRW.QuarantineName == "" {
+			c.Synthesizer.PromRW.QuarantineName = "trimtab-quarantine"
 		}
 	}
 	for i := range c.Usage.QueryLogs {
@@ -683,10 +728,22 @@ func (c *Config) Validate() error {
 	if c.Inventory.TSDBLimit < 0 {
 		return fmt.Errorf("inventory.tsdbLimit must be >= 0, got %d", c.Inventory.TSDBLimit)
 	}
+	if c.Inventory.QueryConcurrency < 0 {
+		return fmt.Errorf("inventory.queryConcurrency must be >= 0, got %d", c.Inventory.QueryConcurrency)
+	}
+	if c.Inventory.SeriesCountBatchSize < 0 {
+		return fmt.Errorf("inventory.seriesCountBatchSize must be >= 0, got %d", c.Inventory.SeriesCountBatchSize)
+	}
+	if c.Inventory.QueryRateLimit < 0 {
+		return fmt.Errorf("inventory.queryRateLimit must be >= 0, got %v", c.Inventory.QueryRateLimit)
+	}
 	if _, err := c.Inventory.EffectiveAuth(); err != nil {
 		return err
 	}
 	for _, ql := range c.Usage.QueryLogs {
+		if ql.CursorOverlap < 0 {
+			return fmt.Errorf("usage.queryLogs.cursorOverlap must be >= 0, got %s", ql.CursorOverlap)
+		}
 		if ql.Loki != nil {
 			if ql.Loki.MaxPagesPerChunk < 0 {
 				return fmt.Errorf("usage.queryLogs.loki.maxPagesPerChunk must be >= 0, got %d", ql.Loki.MaxPagesPerChunk)
@@ -755,6 +812,19 @@ func (c *Config) Validate() error {
 	if c.Policy.MinObservationWindow <= 0 {
 		return errors.New("policy.minObservationWindow must be positive")
 	}
+	if c.Policy.StaticOnlyMaxDropPercentPerTranche < 0 || c.Policy.StaticOnlyMaxDropPercentPerTranche > 5.0 {
+		return fmt.Errorf("policy.staticOnlyMaxDropPercentPerTranche must be in [0, 5.0], got %v", c.Policy.StaticOnlyMaxDropPercentPerTranche)
+	}
+	validCatSet := make(map[string]struct{}, len(ValidStaticOnlyCategories()))
+	for _, cat := range ValidStaticOnlyCategories() {
+		validCatSet[cat] = struct{}{}
+	}
+	for _, ack := range c.Policy.StaticOnlyAcknowledgeUnused {
+		norm := strings.ToLower(strings.TrimSpace(ack))
+		if _, ok := validCatSet[norm]; !ok {
+			return fmt.Errorf("unsupported policy.staticOnlyAcknowledgeUnused category %q (valid: %v)", ack, ValidStaticOnlyCategories())
+		}
+	}
 	for _, pat := range c.Policy.EffectiveNeverDropPatterns() {
 		if _, err := regexp.Compile(pat); err != nil {
 			return fmt.Errorf("invalid neverDrop regex %q: %w", pat, err)
@@ -771,6 +841,12 @@ func (c *Config) Validate() error {
 	case "alloy", "otel", "promrw", "prometheus-remote-write":
 	default:
 		return fmt.Errorf("unsupported synthesizer.target %q (expected \"alloy\", \"otel\", or \"promrw\")", c.Synthesizer.Target)
+	}
+	actionMode := strings.ToLower(strings.TrimSpace(c.Synthesizer.ActionMode))
+	switch actionMode {
+	case "", "drop", "quarantine":
+	default:
+		return fmt.Errorf("unsupported synthesizer.actionMode %q (expected \"drop\" or \"quarantine\")", c.Synthesizer.ActionMode)
 	}
 	if al := c.Synthesizer.Alloy; al != nil {
 		switch al.Mode {
@@ -801,6 +877,12 @@ func (c *Config) Validate() error {
 		}
 		if prw.MaxTermsPerRule < 0 {
 			return fmt.Errorf("synthesizer.promRW.maxTermsPerRule must be >= 0, got %d", prw.MaxTermsPerRule)
+		}
+		target := strings.ToLower(strings.TrimSpace(c.Synthesizer.Target))
+		if actionMode == "quarantine" && (target == "promrw" || target == "prometheus-remote-write") {
+			if (prw.Mode == "remote_write" || prw.Mode == "prometheus_operator_patch") && strings.TrimSpace(prw.QuarantineURL) == "" {
+				return fmt.Errorf("synthesizer.promRW.quarantineURL is required when actionMode is \"quarantine\" and mode is %q", prw.Mode)
+			}
 		}
 	}
 	return nil

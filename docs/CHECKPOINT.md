@@ -8,9 +8,9 @@
 
 ## Current Status
 
-- **Completed Phases:** **Phase 1 (Metrics CLI MVP + Grafana Alloy)**, **Phase 1.1 (OpenTelemetry Collector Synthesizer + Loki Query-Log Source)**, **Phase 2.1 (Prometheus `remote_write` Synthesizer)**, **Phase 2.1a (GitHub PR CI, Release Pipeline & Toolchain Hygiene)**, **Phase 2.1b (Safety-Critical Hardening)**, **Phase 2.1c (Unified Backend Auth, Live-Scale Hardening & `trimtab doctor`)**, **Phase 2.1d (Lean Helm Chart & Non-Prod Quickstart)**, **Phase 2.2 (Critical Infrastructure & Ruler Usage Sources)**, AND **Phase 2.3 (Observability Ecosystem Static Consumers)**
-- **Overall State:** Verified & Green — ready to execute **Phase 2.4 (Live-Scale Hardening & Incremental Query-Log Ingestion)** (see [docs/PLAN.md](PLAN.md))
-- **Last Updated:** 2026-11-23
+- **Completed Phases:** **Phase 1 (Metrics CLI MVP + Grafana Alloy)**, **Phase 1.1 (OpenTelemetry Collector Synthesizer + Loki Query-Log Source)**, **Phase 2.1 (Prometheus `remote_write` Synthesizer)**, **Phase 2.1a (GitHub PR CI, Release Pipeline & Toolchain Hygiene)**, **Phase 2.1b (Safety-Critical Hardening)**, **Phase 2.1c (Unified Backend Auth, Live-Scale Hardening & `trimtab doctor`)**, **Phase 2.1d (Lean Helm Chart & Non-Prod Quickstart)**, **Phase 2.2 (Critical Infrastructure & Ruler Usage Sources)**, **Phase 2.3 (Observability Ecosystem Static Consumers)**, **Phase 2.4 (Live-Scale Hardening, Incremental Query-Log Ingestion & HTML Report)**, AND **Phase 2.6b (Pure-SaaS Opt-In Static-Only Mode & Shadow/Quarantine Workflow)**
+- **Overall State:** Verified & Green — ready to execute **Phase 2.5 (GitOps PR Actuator, Operational Alerting & Grafana Dashboard)** (see [docs/PLAN.md](PLAN.md))
+- **Last Updated:** 2026-11-29
 - **Go Toolchain:** `go 1.27` in `go.mod` (`module trimtab.io/trimtab`, built/verified with Go `1.27.3`)
 - **Verification Command:** `go test -race ./... && go build ./cmd/trimtab`
 - **Demo Commands:** `make demo` (Alloy) | `make demo-otel` (OTel Collector) | `make demo-promrw` (Prometheus `remote_write`) | `make demo-markdown`
@@ -35,9 +35,10 @@
 - [x] **P2.1d — Lean Helm Chart (`charts/trimtab/`) & Non-Prod Quickstart:** Zero-CRD Helm chart deploying `trimtab` as a read-only `CronJob` + PVC ledger + `envFrom` Secrets + `helm test` (`trimtab doctor`), `values.schema.json`, standalone `charts/trimtab/README.md`, `examples/values-nonprod.yaml` (`1d` window / `15m` soak / `probeFirstSeen`) + `values-prod.yaml` / `values-otel.yaml` / `values-promrw.yaml`, CI `helm lint`/`helm template` + GHCR OCI chart publishing (`pkg/config/helm_chart_test.go`).
 - [x] **P2.2 — Critical Infrastructure & Ruler Usage Sources:** Mimir/Cortex (`/prometheus/config/v1/rules`) and Prometheus/Thanos (`/api/v1/rules`) HTTP Ruler scanners (`pkg/usage/ruler/`) + multi-doc YAML `ManifestSource` scanner (`pkg/usage/k8sconsumers/`) covering KEDA, `prometheus-adapter`, Argo Rollouts, and Flagger, plus unified auth/doctor checks and `BaselineCounts` HWM drift protection (`TestSafetyMatrix_P22_RulersAndK8sConsumers`).
 - [x] **P2.3 — Observability Ecosystem Static Consumers:** Alertmanager YAML/CRD/`/api/v2/status` label scanner (`pkg/usage/alertmanager/` — scoping protected routing/grouping/inhibit/template labels exclusively to alerted metrics), Perses local dir + REST API dashboard scanner (`pkg/usage/perses/` — `PrometheusTimeSeriesQuery` + variables + `dashboard_uid` wildcard exclusion), and Sloth/Pyrra/OpenSLO specification scanner (`pkg/usage/slo/`), plus `BaselineCounts` HWM drift guards (`TestSafetyMatrix_P23_AlertmanagerPersesAndSLO`).
-- [ ] **P2.4 — Live-Scale Hardening, Incremental Query-Log Ingestion & HTML Report:** Incremental query-log cursors (`LastScannedAt` + overlap), `series == 0` remnant filtering *(done)*, live-scale batching, `--format html` static HTML report (`pkg/report/html.go` + `make demo-html`) *(done)*, Helm PVC/Day-2 docs, multi-target E2E profiles (`promrw`, `otel`).
+- [x] **P2.4 — Live-Scale Hardening, Incremental Query-Log Ingestion & HTML Report:** Incremental query-log cursors (`QueryLogCursor`/`QueryLogFileCursor`, `cursorOverlap`, `disableIncremental`, `--full-rescan`, `CoveredDates` pruning), `series == 0` remnant filtering (`StaleFamilies` + `trimtab_stale_families`), live-scale batching/concurrency/rate-limiting (`queryConcurrency`, `seriesCountBatchSize`, `queryRateLimit`), `--format html` static HTML report (`pkg/report/html.go` + `make demo-html`), Helm `WaitForFirstConsumer` bootstrap & Day-2 RWO Job docs, multi-target E2E profiles (`make e2e-promrw`, `make e2e-otel`), and 5k-family / 100k-query scale test & benchmark.
 - [ ] **P2.5 — GitOps PR Actuator, Operational Alerting & Grafana Dashboard:** GitHub/GitLab tranched drop PRs, YAML-AST dead-rule cleanup PRs, automated `[URGENT]` Regret Revert PRs, `pkg/notify` webhooks, `trimtab_*` Pushgateway/textfile (`--metrics-out`) status metrics & bundled `deploy/dashboards/trimtab-overview.json` + Helm sidecar ConfigMap *(done)*.
 - [ ] **P2.6 — Query-Log Genericity & Lightweight In-Cluster K8s Discovery:** Live `prom-analytics-proxy` API, Thanos/VictoriaMetrics log formats, Elasticsearch/OpenSearch + ClickHouse/VictoriaLogs adapters, read-only `inCluster` `ManifestSource`.
+- [x] **P2.6b — Pure-SaaS Opt-In Static-Only Mode & Shadow/Quarantine Workflow:** Keep strict Report-Only & Human-in-the-Loop defaults; high-friction `policy.allowStaticOnlyDrops` gate requiring comprehensive static discovery (Grafana/Perses, Rulers/PromRules, K8s consumers, Alertmanager, SLOs) or explicit `staticOnlyAcknowledgeUnused`, `<=5%` tranche cap (`staticOnlyMaxDropPercentPerTranche`), mandatory human activation (`synth --activate`, and future `P2.5` GitOps PRs), `MEDIUM` confidence / no-regret banners (`table`/`markdown`/`json`/`html` + `trimtab_static_only_mode`), optional `synthesizer.actionMode: "quarantine"` across Alloy (`quarantine_forward_to`), PromRW (`quarantineURL`/`quarantineName`), and OTel (`filter/trimtab_quarantine`), plus [docs/STATIC_ONLY_AND_QUARANTINE.md](STATIC_ONLY_AND_QUARANTINE.md).
 - [ ] **P2.7 — Per-Team Attribution & OpenCost-Style FinOps Exporter:** Team resolver chain, `TelemetryBudget` evaluation, `trimtab serve` `/metrics` exporter + FinOps Grafana dashboard panels (`deploy/dashboards/`).
 - [ ] **P2.8 — Multi-Cluster & Per-Selector Drop Scoping:** `pkg/scope/`, Ledger v2 migration, global-query safety invariant.
 - [ ] **P2.9 — Kubernetes Operator & CRDs *(Deferred / Opt-In)*:** `TelemetryAuditPolicy`, `TelemetryBudget`, `TelemetryRecommendation` (with `breakGlassUntil`).
@@ -61,7 +62,7 @@ All 13 invariants live in [pkg/engine/safety_matrix_test.go](../pkg/engine/safet
 11. [x] `TestSafetyMatrix_11_LogRotationSurvivalAndTrailingBitmap` — Day-10 family & `_bucket` queries rotated off disk stay protected at Day-30 via ledger timestamps (`LastQueriedAt`/`LastBucketQueriedAt`), expire at Day-45, and a 3-week middle gap in `CoveredDates` forces Report-Only mode.
 12. [x] `TestSafetyMatrix_12_ObservationOnlyAnalyzeAndConfirmedSoak` — Observation-only `analyze` never activates tranches; `synth --preview-next` previews without mutating ledger; `synth --activate` enters `pending_confirmation`, warns after `>48h`, and starts soak only once dropped series (including `_bucket`-only drops) reach `0` or `--confirm-tranche` is passed.
 13. [x] `TestSafetyMatrix_13_PerExpressionQueryLogWildcards` — Diverse exact queries from a shared caller IP/`User-Agent` across `>50%` of inventory are NOT flagged as wildcards, while a single `{__name__=~".+"}` query IS flagged and can be excluded via `query_regex`/`dashboard_uid` without dropping other queries.
-- [x] Bonus: `TestBaselineHWMAndDailyQueryLogRate`, `TestCapabilityNegotiationAndNativeHistogram`, `TestWildcardProtectorAndSoakProgression`, plus Alloy, OTel & PromRW Golden Tests (`pkg/synthesizer/alloy/alloy_test.go`, `pkg/synthesizer/otel/otel_test.go`, `pkg/synthesizer/promrw/promrw_test.go`) and CLI E2E Tests (`cmd/trimtab/main_test.go`).
+- [x] Bonus: `TestBaselineHWMAndDailyQueryLogRate`, `TestCapabilityNegotiationAndNativeHistogram`, `TestWildcardProtectorAndSoakProgression`, `TestSafetyMatrix_P22_RulersAndK8sConsumers`, `TestSafetyMatrix_P23_AlertmanagerPersesAndSLO`, `TestSafetyMatrix_P24_IncrementalCursorsAndStaleRemnants`, `TestSafetyMatrix_P26b_StaticOnlyOptInAndGuardrails`, `TestScale_5kFamilies100kQueryLogEntries`, plus Alloy, OTel & PromRW Golden Tests (`pkg/synthesizer/alloy/alloy_test.go`, `pkg/synthesizer/otel/otel_test.go`, `pkg/synthesizer/promrw/promrw_test.go`) and CLI E2E Tests (`cmd/trimtab/main_test.go`).
 
 ---
 
@@ -69,14 +70,14 @@ All 13 invariants live in [pkg/engine/safety_matrix_test.go](../pkg/engine/safet
 
 | Package / Path | Status | Key Tests |
 | :--- | :--- | :--- |
-| `cmd/trimtab/` | Done | `main_test.go` (Alloy, OTel, JSON, Regret, `doctor` E2E) |
-| `pkg/config/` | Done | `config_test.go` (auth/TLS mutual exclusion, Alloy modes, policy hardening) |
+| `cmd/trimtab/` | Done | `main_test.go` (Alloy, OTel, JSON, HTML, metrics/Pushgateway, Regret, `--full-rescan`, `doctor` E2E) |
+| `pkg/config/` | Done | `config_test.go`, `helm_chart_test.go` (auth/TLS, Alloy/PromRW modes, P2.4 concurrency/cursor defaults, multi-target E2E profile validation) |
 | `pkg/httpclient/` | Done | `client_test.go` (Basic, Bearer, Custom Headers `*Env`/`*File` hot-reload, TLS/mTLS, redaction, `429`/`503` retries, `401`/`403` fail-closed) |
 | `pkg/metrics/` | Done | `types_test.go` |
-| `pkg/state/` | Done | `ledger_test.go` |
-| `pkg/inventory/prometheus/` | Done | `client_test.go` (HTTP + short retention warn + fixture `without`) |
+| `pkg/state/` | Done | `ledger_test.go` (trailing bitmap, `QueryLogCursors`, `CoveredDates` pruning, v1 compat) |
+| `pkg/inventory/prometheus/` | Done | `client_test.go` (HTTP + short retention warn + fixture `without` + `ratelimit.go` + concurrency/batchSize) |
 | `pkg/usage/promql/` | Done | `extractor_test.go` |
-| `pkg/usage/querylog/` | Done | `reader_test.go` (glob, `prom-analytics-proxy`, Loki) |
+| `pkg/usage/querylog/` | Done | `reader_test.go`, `cursor.go` (glob, `prom-analytics-proxy`, Loki, incremental cursors & file-skip) |
 | `pkg/usage/grafana/` | Done | `scanner_test.go` (HTTP + local dir + managed alerts) |
 | `pkg/usage/promrules/` | Done | `scanner_test.go` (alerts, recording rules, Go templates, `or vector(0)`) |
 | `pkg/usage/ruler/` | Done | `ruler_test.go` (Mimir YAML `/prometheus/config/v1/rules`, Prometheus/Thanos JSON `/api/v1/rules`, HTTP fail-closed & secret redaction) |
@@ -84,12 +85,12 @@ All 13 invariants live in [pkg/engine/safety_matrix_test.go](../pkg/engine/safet
 | `pkg/usage/alertmanager/` | Done | `scanner_test.go` (YAML/CRD/`/api/v2/status` routing, inhibit, `group_by '...'`, receiver templates, HTTP 401 redaction) |
 | `pkg/usage/perses/` | Done | `scanner_test.go` (local JSON/YAML dir + REST API `/api/v1/projects/...`, variables, `PrometheusTimeSeriesQuery`, HTTP 403 redaction) |
 | `pkg/usage/slo/` | Done | `scanner_test.go` (Sloth CRD & standalone, Pyrra `ratio`/`latency`/`bool_gauge` + `grouping`, OpenSLO) |
-| `pkg/engine/` | Done | `safety_matrix_test.go` (13/13 invariants + P2.2/P2.3 regression + HWM/rate + capabilities + confirmed soak) |
+| `pkg/engine/` | Done | `safety_matrix_test.go`, `scale_test.go` (13/13 invariants + P2.2/P2.3/P2.4/P2.6b regressions + 5k/100k scale test & benchmark) |
 | `pkg/synthesizer/` | Done | `relabel_test.go` (shared relabel regex & chunking helpers) |
-| `pkg/synthesizer/alloy/` | Done | `alloy_test.go` + 3 golden files |
-| `pkg/synthesizer/otel/` | Done | `otel_test.go` + 2 golden files |
-| `pkg/synthesizer/promrw/` | Done | `promrw_test.go` + 5 golden files + `model/relabel` execution tests |
-| `pkg/report/` | Done | `report_test.go` (`table`, `markdown`, `json`) |
+| `pkg/synthesizer/alloy/` | Done | `alloy_test.go` + 5 golden files (incl. quarantine & quarantine no-op) |
+| `pkg/synthesizer/otel/` | Done | `otel_test.go` + 4 golden files (incl. quarantine & quarantine no-op) |
+| `pkg/synthesizer/promrw/` | Done | `promrw_test.go` + 8 golden files (incl. quarantine modes) + `model/relabel` execution tests |
+| `pkg/report/` | Done | `report_test.go` (`table`, `markdown`, `json`, `html`, `trimtab_*` Prometheus metrics & Grafana dashboard validation) |
 | `examples/demo/` | Done | Offline 391k-series demo + Alloy, OTel & Prometheus `remote_write` configs |
 | `charts/trimtab/` | Done | Lean zero-CRD `CronJob` Helm chart + PVC ledger + `envFrom` Secrets + `helm test` (`trimtab doctor`), `values.schema.json`, standalone `README.md`, `examples/values-*.yaml` |
 | `deploy/k8s/` | Done | Read-only CronJob + PVC ledger + Secret `envFrom` reference manifests |
@@ -114,8 +115,7 @@ All 13 invariants live in [pkg/engine/safety_matrix_test.go](../pkg/engine/safet
    go test -race ./... && go build ./cmd/trimtab
    make demo && make demo-otel && make demo-promrw
    ```
-3. **Next Build Target — Phase 2.4** (full specifications for all upcoming phases live in [docs/PLAN.md](PLAN.md); refine/append there rather than creating separate phase plan files, and update this checkpoint after each item):
-   - **P2.4 — Live-Scale Hardening & Incremental Query-Log Ingestion (`pkg/state/`, `pkg/usage/querylog/`, `pkg/inventory/prometheus/`, `charts/trimtab/`, `test/e2e/`).**
+3. **Next Build Target — Phase 2.5** (full specifications for all upcoming phases live in [docs/PLAN.md](PLAN.md); refine/append there rather than creating separate phase plan files, and update this checkpoint after each item):
    - **P2.5 — GitOps PR Actuator & Operational Alerting (`pkg/actuator/gitops/`, `pkg/notify/`).**
    - **P2.6 — Query-Log Genericity & Lightweight In-Cluster K8s Discovery (`pkg/usage/querylog/`, `pkg/usage/k8sconsumers/`).**
    - **P2.7 — Per-Team Attribution & OpenCost-Style FinOps Exporter (`pkg/attribution/`, `pkg/exporter/`).**

@@ -126,6 +126,9 @@ config:
     tsdbLimit: 10000
     probeFirstSeen: false
     timeout: 30s
+    queryConcurrency: 4
+    seriesCountBatchSize: 50
+    queryRateLimit: 0
     enableCollapseQueries: true
     maxCollapseFamilies: 25
     # Metrics emitted via OTel prometheus receiver keep Prometheus names by default;
@@ -164,10 +167,15 @@ config:
     disableDefaultNeverDrop: false
     excludeSources: []
     excludeRegretCallers: []
+    allowStaticOnlyDrops: false
+    staticOnlyAcknowledgeUnused: []
+    staticOnlyMaxDropPercentPerTranche: 5
 
   synthesizer:
     # Target collector format: alloy | otel | promrw
     target: alloy
+    # Action mode: drop (default) | quarantine
+    actionMode: drop
     outputPath: /var/lib/trimtab/trimtab.alloy
     alloy:
       mode: module

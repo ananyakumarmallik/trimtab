@@ -219,3 +219,72 @@ func TestSubDayAndOneDayCoverageAndRegretResolution(t *testing.T) {
 		t.Fatal("victim_a must remain pinned to neverDrop after regret resolution")
 	}
 }
+
+func TestQueryLogCursorsAndCoveredDatesPruning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	l := NewLedger()
+	l.SetQueryLogCursor(&QueryLogCursor{
+		SourceKey:     "file:0:/var/log/prom/*.jsonl",
+		Fingerprint:   "abc123",
+		LastScannedAt: now.Add(-5 * time.Minute),
+		UpdatedAt:     now,
+		Files: map[string]QueryLogFileCursor{
+			"/var/log/prom/old.jsonl.gz": {
+				Size:         4096,
+				ModTime:      now.Add(-48 * time.Hour),
+				MaxTimestamp: now.Add(-48 * time.Hour),
+			},
+		},
+	})
+
+	// Seed ancient and recent CoveredDates to verify pruning (>90d) while preserving trailing 30d.
+	observed := map[string]int{
+		now.Add(-120 * 24 * time.Hour).Format("2006-01-02"): 15,
+		now.Add(-91 * 24 * time.Hour).Format("2006-01-02"):  10,
+		now.Add(-20 * 24 * time.Hour).Format("2006-01-02"):  25,
+		now.Format("2006-01-02"):                            30,
+	}
+	l.UpdateQueryLogCoverage(observed, now.Add(-20*24*time.Hour), now, 55, 0, 0, now, 30*24*time.Hour)
+
+	if err := l.Save(path); err != nil {
+		t.Fatalf("Save error: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load error: %v", err)
+	}
+
+	cur, ok := loaded.QueryLogCursors["file:0:/var/log/prom/*.jsonl"]
+	if !ok || cur.Fingerprint != "abc123" || len(cur.Files) != 1 {
+		t.Fatalf("QueryLogCursor not persisted cleanly: %+v", loaded.QueryLogCursors)
+	}
+	fc := cur.Files["/var/log/prom/old.jsonl.gz"]
+	if fc.Size != 4096 || fc.MaxTimestamp.IsZero() {
+		t.Fatalf("QueryLogFileCursor not persisted cleanly: %+v", fc)
+	}
+	if _, exists := loaded.QueryLogCoverage.CoveredDates[now.Add(-120*24*time.Hour).Format("2006-01-02")]; exists {
+		t.Fatal("expected 120d-old CoveredDates entry to be pruned")
+	}
+	if _, exists := loaded.QueryLogCoverage.CoveredDates[now.Add(-91*24*time.Hour).Format("2006-01-02")]; exists {
+		t.Fatal("expected 91d-old CoveredDates entry to be pruned")
+	}
+	if loaded.QueryLogCoverage.CoveredDates[now.Add(-20*24*time.Hour).Format("2006-01-02")] != 25 {
+		t.Fatalf("expected 20d-old CoveredDates preserved, got %+v", loaded.QueryLogCoverage.CoveredDates)
+	}
+
+	// Backward compatibility: v1 JSON without query_log_cursors initializes non-nil map.
+	v1Path := filepath.Join(dir, "v1.json")
+	if err := os.WriteFile(v1Path, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v1, err := Load(v1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v1.QueryLogCursors == nil {
+		t.Fatal("expected non-nil QueryLogCursors on v1 load")
+	}
+}

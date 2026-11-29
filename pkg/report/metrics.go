@@ -33,6 +33,7 @@ func RenderPrometheusMetrics(rep *metrics.AuditReport, tenant string) string {
 	writeGauge(&b, "trimtab_active_series", "Total active time series discovered in TSDB inventory.", baseLabels, fmt.Sprintf("%d", rep.Summary.TotalActiveSeries))
 	writeGauge(&b, "trimtab_total_families", "Total metric families discovered in TSDB inventory.", baseLabels, fmt.Sprintf("%d", rep.Summary.TotalFamilies))
 	writeGauge(&b, "trimtab_protected_families", "Metric families protected from dropping.", baseLabels, fmt.Sprintf("%d", rep.Summary.ProtectedFamilies))
+	writeGauge(&b, "trimtab_stale_families", "Metric families with 0 active series in current TSDB inventory.", baseLabels, fmt.Sprintf("%d", rep.Summary.StaleFamilies))
 	writeGauge(&b, "trimtab_droppable_families", "Metric families currently eligible for dropping.", baseLabels, fmt.Sprintf("%d", rep.Summary.DroppableFamilies))
 	writeGauge(&b, "trimtab_droppable_series", "Total series eligible for dropping across tranches.", baseLabels, fmt.Sprintf("%d", rep.Summary.DroppableSeries))
 	writeGauge(&b, "trimtab_droppable_percent", "Percentage of active series eligible for dropping.", baseLabels, fmt.Sprintf("%.2f", rep.Summary.DroppablePercent))
@@ -52,6 +53,7 @@ func RenderPrometheusMetrics(rep *metrics.AuditReport, tenant string) string {
 	fmt.Fprintf(&b, "trimtab_query_log_queries{%s,origin=\"excluded\"} %d\n", baseLabels, rep.Safety.ExcludedQueries)
 
 	writeGauge(&b, "trimtab_safety_gate_report_only", "1 when Trimtab is holding synthesis in Report-Only mode.", baseLabels, boolGauge(rep.Safety.ReportOnly))
+	writeGauge(&b, "trimtab_static_only_mode", "1 when pure-SaaS static-only opt-in mode is active without runtime query logs.", baseLabels, boolGauge(rep.Safety.StaticOnlyMode))
 	writeGauge(&b, "trimtab_safety_gate_blocked", "1 when drop synthesis is blocked by a safety gate.", baseLabels, boolGauge(rep.Safety.Blocked))
 	writeGauge(&b, "trimtab_baseline_drift_detected", "1 when baseline drift circuit breaker tripped.", baseLabels, boolGauge(rep.Safety.BaselineDriftDetected))
 	writeGauge(&b, "trimtab_sanity_ceiling_tripped", "1 when maxTotalDroppablePercent sanity ceiling tripped.", baseLabels, boolGauge(rep.Safety.SanityCeilingTripped))

@@ -406,9 +406,12 @@ type SafetyGateStatus struct {
 	UnresolvedRegrets        int           `json:"unresolvedRegrets"`
 	PendingRevertFamilies    []string      `json:"pendingRevertFamilies,omitempty"`
 	PendingConfirmation      bool          `json:"pendingConfirmation,omitempty"`
-	PendingConfirmationSince time.Time     `json:"pendingConfirmationSince,omitempty"`
-	ActiveTrancheStatus      string        `json:"activeTrancheStatus,omitempty"`
-	NextTrancheReady         bool          `json:"nextTrancheReady,omitempty"`
+	PendingConfirmationSince     time.Time     `json:"pendingConfirmationSince,omitempty"`
+	ActiveTrancheStatus          string        `json:"activeTrancheStatus,omitempty"`
+	NextTrancheReady             bool          `json:"nextTrancheReady,omitempty"`
+	StaticOnlyMode               bool          `json:"staticOnlyMode,omitempty"`
+	StaticOnlyMissingCategories  []string      `json:"staticOnlyMissingCategories,omitempty"`
+	StaticOnlyAcknowledgedUnused []string      `json:"staticOnlyAcknowledgedUnused,omitempty"`
 }
 
 // AuditSummary holds top-level numbers for the CLI header and JSON output.
@@ -426,6 +429,7 @@ type AuditSummary struct {
 	SynthesizedPercent       float64    `json:"synthesizedPercent"`
 	MaxDropPercentPerTranche float64    `json:"maxDropPercentPerTranche"`
 	ProtectedFamilies        int        `json:"protectedFamilies"`
+	StaleFamilies            int        `json:"staleFamilies,omitempty"`
 	ActiveDropWatchCount     int        `json:"activeDropWatchCount"`
 }
 
@@ -452,16 +456,18 @@ func (c Capabilities) SupportsNamingMode(m NamingMode) bool {
 type AuditReport struct {
 	Name                   string                  `json:"name"`
 	GeneratedAt            time.Time               `json:"generatedAt"`
-	WindowDays             float64                 `json:"windowDays"`
-	SoakWindow             time.Duration           `json:"soakWindow"`
-	Target                 string                  `json:"target"`
-	Summary                AuditSummary            `json:"summary"`
+	WindowDays              float64                 `json:"windowDays"`
+	SoakWindow              time.Duration           `json:"soakWindow"`
+	Target                  string                  `json:"target"`
+	ActionMode              string                  `json:"actionMode,omitempty"`
+	Summary                 AuditSummary            `json:"summary"`
 	Safety                 SafetyGateStatus        `json:"safety"`
 	WildcardSources        []WildcardSource        `json:"wildcardSources,omitempty"`
 	Tranches               []Tranche               `json:"tranches,omitempty"`
 	ActiveDrops            []Recommendation        `json:"activeDrops,omitempty"`
 	ProjectedDrops         []Recommendation        `json:"projectedDrops,omitempty"`
 	ProtectedReasons       map[string]string       `json:"protectedReasons,omitempty"`
+	StaleFamilies          []string                `json:"staleFamilies,omitempty"`
 	OversizedFamilies      []Recommendation        `json:"oversizedFamilies,omitempty"`
 	CapabilityAdvisories   []Recommendation        `json:"capabilityAdvisories,omitempty"`
 	DeadRecordingRules     []DeadRuleAdvisory      `json:"deadRecordingRules,omitempty"`
