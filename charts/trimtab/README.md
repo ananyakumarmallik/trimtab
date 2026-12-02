@@ -53,7 +53,7 @@ config:
 **From GitHub Container Registry (OCI):**
 
 ```bash
-helm upgrade --install trimtab oci://ghcr.io/trimtab-io/charts/trimtab \
+helm upgrade --install trimtab oci://ghcr.io/ananyakumarmallik/charts/trimtab \
   -n trimtab --create-namespace \
   -f my-values.yaml
 ```
@@ -206,7 +206,7 @@ config:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `image.repository` | string | `ghcr.io/trimtab-io/trimtab` | Container image repository |
+| `image.repository` | string | `ghcr.io/ananyakumarmallik/trimtab` | Container image repository |
 | `image.tag` | string | `""` | Overrides `.Chart.AppVersion` |
 | `image.pullPolicy` | string | `IfNotPresent` | Image pull policy |
 | `serviceAccount.create` | bool | `true` | Create dedicated ServiceAccount |

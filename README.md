@@ -108,7 +108,7 @@ trimtab analyze --config trimtab.yaml --full-rescan
 Deploy Trimtab in any Kubernetes cluster as a zero-CRD, read-only `CronJob` backed by a persistent State Ledger PVC and `trimtab doctor` `helm test` verification:
 
 ```bash
-helm upgrade --install trimtab oci://ghcr.io/trimtab-io/charts/trimtab \
+helm upgrade --install trimtab oci://ghcr.io/ananyakumarmallik/charts/trimtab \
   -n trimtab --create-namespace \
   -f ./charts/trimtab/examples/values-prod.yaml
 

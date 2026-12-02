@@ -2,7 +2,7 @@
 # Override only the sections you need; see charts/trimtab/examples/ for ready-made profiles.
 
 image:
-  repository: ghcr.io/trimtab-io/trimtab
+  repository: ghcr.io/ananyakumarmallik/trimtab
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""

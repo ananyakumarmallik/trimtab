@@ -29,7 +29,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: trimtab
-              image: ghcr.io/trimtab-io/trimtab:latest
+              image: ghcr.io/ananyakumarmallik/trimtab:latest
               imagePullPolicy: IfNotPresent
               args:
                 - analyze
