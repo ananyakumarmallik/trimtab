@@ -252,7 +252,7 @@ All 11 Non-Negotiable Safety Invariants in [AGENT.md](../AGENT.md#L30-L49) MUST 
   1. **Helm Chart Core (`charts/trimtab/`):**
      - `Chart.yaml` (`apiVersion: v2`, `name: trimtab`, `appVersion` matching release tags).
      - `values.yaml` & `values.schema.json`: heavily commented defaults with JSON Schema validation at install/upgrade time, exposing:
-       - `image` (`ghcr.io/trimtab-io/trimtab`), `imagePullSecrets`, `serviceAccount` (with optional annotations for IRSA / Workload Identity).
+       - `image` (`ghcr.io/ananyakumarmallik/trimtab`), `imagePullSecrets`, `serviceAccount` (with optional annotations for IRSA / Workload Identity).
        - `cronjob`: `schedule` (default `"0 */6 * * *"`), `concurrencyPolicy: Forbid`, `successfulJobsHistoryLimit`, `failedJobsHistoryLimit`, `reportFormat` (`table` | `markdown` | `json`), `extraArgs`, `resources`, `nodeSelector`, `tolerations`, `affinity`.
        - Security defaults: `runAsNonRoot: true`, `runAsUser: 65532`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`.
        - Credentials & certs: `envFrom` (for `*Env` Secrets), `extraVolumes` / `extraVolumeMounts` (for `*File` Secrets and TLS/mTLS CA/client cert Secrets).

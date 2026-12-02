@@ -6,7 +6,7 @@ version: 0.1.0
 appVersion: "v0.0.1-beta.2"
 home: https://trimtab.io
 sources:
-  - https://github.com/trimtab-io/trimtab
+  - https://github.com/ananyakumarmallik/trimtab
 keywords:
   - telemetry
   - prometheus
